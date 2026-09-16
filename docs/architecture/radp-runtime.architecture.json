@@ -1,0 +1,315 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "KV-CARE — Runtime Architecture",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/hjkim24/RADP.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "100b56ee784746fea2632f2411514a809eaccba6"
+    }
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "Client / Sweep Driver",
+      "sublabel": "gRPC Generate · REST /api/*",
+      "pos": [
+        40,
+        344
+      ],
+      "size": [
+        190,
+        86
+      ],
+      "sources": [
+        {
+          "path": "experiments/b1_ft_fleet.py",
+          "label": "failure-injection sweep"
+        }
+      ]
+    },
+    {
+      "id": "scheduler",
+      "type": "backend",
+      "label": "Recovery-Aware Scheduler",
+      "sublabel": "layer-split DP + backup map",
+      "pos": [
+        380,
+        90
+      ],
+      "size": [
+        190,
+        64
+      ],
+      "sources": [
+        {
+          "path": "radp/coordinator/scheduler.py",
+          "label": "alternating search"
+        },
+        {
+          "path": "radp/coordinator/recovery_table.py",
+          "label": "greedy backup solver"
+        }
+      ]
+    },
+    {
+      "id": "gateway",
+      "type": "backend",
+      "label": "Request Gateway",
+      "sublabel": "decode loop · detect · recover",
+      "pos": [
+        380,
+        344
+      ],
+      "size": [
+        190,
+        86
+      ],
+      "sources": [
+        {
+          "path": "radp/coordinator/gateway.py",
+          "label": "request and recovery path"
+        },
+        {
+          "path": "radp/coordinator/failure_detector.py",
+          "label": "heartbeat 1 s / 5 s"
+        }
+      ]
+    },
+    {
+      "id": "rstate",
+      "type": "database",
+      "label": "Recovery State Store",
+      "sublabel": "parity P, Q · input mirror",
+      "pos": [
+        380,
+        540
+      ],
+      "size": [
+        190,
+        74
+      ],
+      "sources": [
+        {
+          "path": "radp/coordinator/parity_cache.py"
+        },
+        {
+          "path": "radp/coordinator/activation_cache.py"
+        },
+        {
+          "path": "radp/coordinator/gf256.py"
+        }
+      ]
+    },
+    {
+      "id": "head",
+      "type": "backend",
+      "label": "Head Worker",
+      "sublabel": "layers 1-6 · unprotected",
+      "pos": [
+        810,
+        90
+      ],
+      "size": [
+        190,
+        64
+      ],
+      "sources": [
+        {
+          "path": "radp/worker/stage_runner.py"
+        }
+      ]
+    },
+    {
+      "id": "stages",
+      "type": "backend",
+      "label": "Protected Stages",
+      "sublabel": "five workers · 26 decoder layers",
+      "pos": [
+        810,
+        344
+      ],
+      "size": [
+        190,
+        86
+      ],
+      "sources": [
+        {
+          "path": "radp/worker/server.py",
+          "label": "RunStage and chain forward"
+        }
+      ]
+    },
+    {
+      "id": "backup",
+      "type": "backend",
+      "label": "Preloaded Backups",
+      "sublabel": "R(s) weights resident on peers",
+      "pos": [
+        810,
+        540
+      ],
+      "size": [
+        190,
+        74
+      ],
+      "sources": [
+        {
+          "path": "radp/worker/server.py",
+          "line": 408,
+          "label": "LoadBackup / PromoteBackup"
+        }
+      ]
+    },
+    {
+      "id": "hub",
+      "type": "external",
+      "label": "Model Weight Store",
+      "sublabel": "OPT-6.7B safetensors",
+      "pos": [
+        1060,
+        90
+      ],
+      "size": [
+        170,
+        64
+      ],
+      "sources": [
+        {
+          "path": "radp/common/model_utils.py"
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Coordinator node — no standby",
+      "wraps": [
+        "scheduler",
+        "gateway",
+        "rstate"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Parity protection domain",
+      "wraps": [
+        "stages",
+        "backup"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "req",
+      "from": "client",
+      "to": "gateway",
+      "label": "Generate (stream)",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "id": "plan",
+      "from": "scheduler",
+      "to": "gateway",
+      "label": "placement + backup map",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        475,
+        196
+      ]
+    },
+    {
+      "id": "step",
+      "from": "gateway",
+      "to": "head",
+      "label": "prompt / step input",
+      "variant": "emphasis",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "chain",
+      "from": "head",
+      "to": "stages",
+      "label": "activation in layer order",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelAt": [
+        905,
+        300
+      ]
+    },
+    {
+      "id": "ret",
+      "from": "stages",
+      "to": "gateway",
+      "label": "logits to next token",
+      "variant": "emphasis",
+      "fromSide": "left",
+      "toSide": "right"
+    },
+    {
+      "id": "kv",
+      "from": "stages",
+      "to": "rstate",
+      "label": "KV column + stage input",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "install",
+      "from": "rstate",
+      "to": "backup",
+      "label": "reconstructed KV installed",
+      "variant": "security",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "id": "weights",
+      "from": "hub",
+      "to": "stages",
+      "label": "stage weights at load",
+      "fromSide": "bottom",
+      "toSide": "right"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Primary path — one decode step",
+      "items": [
+        "The gateway embeds the prompt, then drives the chain once per generated token.",
+        "The head stage feeds five protected stages in layer order; the tail returns logits.",
+        "Each protected stage streams its KV column and stage input to the coordinator."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Failure and recovery",
+      "items": [
+        "The RPC trailer carries the failed layer range; the heartbeat covers async forwarding.",
+        "Guarded contract, then XOR (k=1) or GF(2^8) two-erasure decode of the surviving columns.",
+        "The rebuilt KV is installed on the preloaded backup, which is promoted and rewired; a failed check falls back to replay."
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "Placement and trust boundaries",
+      "items": [
+        "Alternating search: layer-split DP against a greedy backup map, up to ten iterations.",
+        "Parity covers non-head stages only; a head failure falls back to full-prefix replay.",
+        "The coordinator holds every parity column and mirror entry and runs without a standby."
+      ]
+    }
+  ]
+}
