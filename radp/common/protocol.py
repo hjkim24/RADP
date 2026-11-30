@@ -126,17 +126,19 @@ class WorkerClient:
         start_layer: int,
         end_layer: int,
         up_to_position: int,
+        timeout: float | None = None,
     ) -> tuple[bytes, int]:
         """Pull a stage's raw KV bytes (positions 0..up_to_position) off a
         worker — used at failure time to rebuild a promoted backup's cache
-        without a full re-prefill (parity recovery)."""
+        without a full re-prefill (parity recovery). ``timeout`` bounds the
+        RPC (None = no deadline, the historical behaviour)."""
         req = radp_pb2.FetchKVRequest(
             request_id=int(request_id),
             start_layer=start_layer,
             end_layer=end_layer,
             up_to_position=up_to_position,
         )
-        resp = self._require_stub().FetchKV(req)
+        resp = self._require_stub().FetchKV(req, timeout=timeout)
         return bytes(resp.kv_bytes), int(resp.num_positions)
 
     def load_kv(

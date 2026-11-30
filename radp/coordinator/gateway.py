@@ -62,6 +62,17 @@ _GRPC_OPTIONS: list[tuple[str, Any]] = [
 
 log = get_logger(__name__)
 
+# Recovery-time FetchKV deadline, the same 10 s the chain hops use. P <= 32 at
+# 7B moves a few MB per stage, far below it.
+# ponytail: fixed; long-context recovery (E7) moves ~100s of MB, raise it there.
+FETCH_KV_TIMEOUT_S = 10.0
+
+
+def _unreachable(e: grpc.RpcError) -> bool:
+    """A FetchKV error that means "the worker is gone", not "bad request"."""
+    code = e.code() if callable(getattr(e, "code", None)) else None
+    return code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
+
 
 @dataclass
 class _RequestState:
@@ -1223,20 +1234,43 @@ class RequestGateway:
 
         # Fetch every survivor's LAYER-major KV up front (before promote/rewire
         # — survivors don't move, so a fallback here stays pristine). Any RPC
-        # failure or geometry mismatch → surgical.
-        try:
-            surv_kv: list[tuple[Stage, bytes]] = []
-            for s in survivors:
+        # failure or geometry mismatch → surgical, EXCEPT under k=2: a sync
+        # chain stops at the first victim, so a second, downstream victim is
+        # first seen here, as a survivor that does not answer. Treat it as the
+        # second failure and reconstruct both via P+Q.
+        surv_kv: list[tuple[Stage, bytes]] = []
+        for s in survivors:
+            try:
                 buf, _ = self._fetch_stage_kv(request_id, s, current_position)
-                surv_kv.append((s, buf))
-        except Exception:  # noqa: BLE001
-            log.exception(
-                "request=%d parity survivor FetchKV failed; fallback to surgical",
-                request_id,
-            )
-            return self._recover_surgical(
-                request_id, head_stage, error, current_position
-            )
+            except grpc.RpcError as e:
+                if self.parity_k == 2 and _unreachable(e):
+                    log.warning(
+                        "request=%d parity: survivor %s[%d..%d] unreachable on "
+                        "FetchKV (%s); treating it as a second failure -> RAID-6",
+                        request_id, s.device, s.start_layer, s.end_layer,
+                        e.code(),
+                    )
+                    self.mark_dead(s.device)
+                    return self._recover_parity_double(
+                        request_id, head_stage, error, current_position,
+                        [dead_stage, s],
+                    )
+                log.exception(
+                    "request=%d parity survivor FetchKV failed; fallback to surgical",
+                    request_id,
+                )
+                return self._recover_surgical(
+                    request_id, head_stage, error, current_position
+                )
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "request=%d parity survivor FetchKV failed; fallback to surgical",
+                    request_id,
+                )
+                return self._recover_surgical(
+                    request_id, head_stage, error, current_position
+                )
+            surv_kv.append((s, buf))
 
         # Each survivor's own absolute KV-slot count comes from its byte length —
         # FetchKV's num_positions only echoes the request. Survivors need NOT
@@ -1383,13 +1417,18 @@ class RequestGateway:
     def _fetch_stage_kv(
         self, request_id: RequestId, stage: Stage, up_to_position: int
     ) -> tuple[bytes, int]:
-        """Pull one stage's LAYER-major ``export_kv`` bytes off its worker."""
+        """Pull one stage's LAYER-major ``export_kv`` bytes off its worker.
+
+        Bounded by ``FETCH_KV_TIMEOUT_S`` so a survivor that died silently
+        (power loss, partition) surfaces as DEADLINE_EXCEEDED instead of
+        hanging recovery on the TCP timeout."""
         with WorkerClient(self.worker_addresses[stage.device]) as client:
             return client.fetch_kv(
                 request_id=request_id,
                 start_layer=int(stage.start_layer),
                 end_layer=int(stage.end_layer),
                 up_to_position=int(up_to_position),
+                timeout=FETCH_KV_TIMEOUT_S,
             )
 
     @staticmethod

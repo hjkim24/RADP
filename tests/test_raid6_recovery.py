@@ -188,3 +188,70 @@ def test_double_dispatch_precedes_head_attribution():
     gw._recover_parity(RequestId(1), gw.placement[0], error=None, current_position=5)
     assert calls.get("double") == [5, 7], f"double not dispatched first: {calls}"
     assert "surgical" not in calls, "regressed: head-check tripped a surgical fallback"
+
+
+def test_raid6_unmarked_second_victim_found_on_fetch(monkeypatch, caplog):
+    """A real double failure, nothing pre-marked: wc crashes on the wire and
+    wd's server is simply gone. The coordinator learns only of wc from the
+    chain error; wd surfaces when recovery's FetchKV to it fails, and recovery
+    must escalate to P+Q (no surgical) and still match the reference."""
+    monkeypatch.setenv("RADP_PARITY", "1")
+    prompt, n, kill_at = "The quick brown fox", 12, 4
+    reference = _healthy_reference(prompt, n)
+
+    ids, placement, recovery = _cfg5()
+    key1, key2 = (7, 8), (9, 10)
+    with in_process_cluster_with_mirror(ids) as (addrs, servers, attach):
+        deploy(addrs, placement, model_id=MODEL, recovery=recovery)
+        wire_chain(addrs, placement)
+        gw = RequestGateway(placement=placement, recovery=recovery,
+                            worker_addresses=addrs, model_id=MODEL,
+                            recovery_mode="parity", parity_k=2)
+        attach(gw)
+        gw.generate(prompt, max_tokens=2)
+
+        surgical = {"n": 0}
+        orig_surgical = gw._recover_surgical
+        def spy(*a, **k):
+            surgical["n"] += 1
+            return orig_surgical(*a, **k)
+        gw._recover_surgical = spy
+
+        rid = gw.new_request_id()
+        c_runner = servers[DeviceId("wc")].runner
+        orig_run = c_runner.run
+        state = {"calls": 0, "tripped": False}
+
+        def flaky_run(request_id, activation_blob, *, start, end, is_prefill):
+            if int(request_id) == int(rid) and (int(start), int(end)) == key1:
+                state["calls"] += 1
+                if state["calls"] - 1 == kill_at and not state["tripped"]:
+                    state["tripped"] = True
+                    n_slots = c_runner.kv_seq_len(
+                        rid, start=LayerIdx(key1[0]), end=LayerIdx(key1[1]))
+                    deadline = time.time() + 8.0
+                    while time.time() < deadline and not (
+                        len(gw.cache.get_history(rid, key1)) > kill_at
+                        and all(gw.parity_cache.is_complete(rid, s)
+                                for s in range(n_slots))):
+                        time.sleep(0.01)
+                    servers[DeviceId("wd")].stop(grace=0)   # second victim: gone
+                    raise RuntimeError("simulated crash wc (wd already down)")
+            return orig_run(request_id, activation_blob, start=start, end=end,
+                            is_prefill=is_prefill)
+
+        c_runner.run = flaky_run
+        with caplog.at_level(logging.WARNING, logger="radp.coordinator.gateway"):
+            gw._prefill(rid, prompt)
+            for _ in range(1, n):
+                gw._decode_step(rid)
+        recovered = list(gw._requests[rid].generated_token_ids)
+        dead = set(gw._dead)
+        gw._evict_everywhere(rid)
+        gw.close()
+
+    assert state["tripped"], "fault never injected"
+    assert "treating it as a second failure" in caplog.text, caplog.text
+    assert surgical["n"] == 0, "fell back to surgical:\n" + caplog.text
+    assert {DeviceId("wc"), DeviceId("wd")} <= dead
+    assert recovered == reference, f"recovered={recovered}\nreference={reference}"
