@@ -19,6 +19,7 @@ from radp.common.model_utils import load_model
 from radp.common.types import DeviceId, LayerIdx, Placement, Stage
 from radp.coordinator.gateway import RequestGateway
 from radp.worker.server import WorkerServer
+from tests._chain import wire_chain
 
 
 @pytest.fixture
@@ -53,6 +54,7 @@ def test_pipeline_matches_full_model(two_workers: dict[DeviceId, str]) -> None:
                 end_layer=int(stage.end_layer),
                 model_id=model_id,
             )
+    wire_chain(two_workers, placement)
 
     gateway = RequestGateway(
         placement=placement,

@@ -18,6 +18,7 @@ from radp.common.protocol import WorkerClient
 from radp.common.types import DeviceId, LayerIdx, Placement, RecoveryTable, Stage
 from radp.coordinator.gateway import RequestGateway
 from radp.worker.server import WorkerServer
+from tests._chain import wire_chain
 
 
 @pytest.fixture
@@ -64,6 +65,7 @@ def test_failure_then_recovery(
                 end_layer=int(stage.end_layer),
                 model_id=model_id,
             )
+    wire_chain(addrs, placement)
 
     # Deploy backups: R(b)=c so c gets b's layers preloaded.
     for j, k in recovery.items():

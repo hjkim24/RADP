@@ -24,6 +24,7 @@ from radp.common.protocol import WorkerClient
 from radp.common.types import DeviceId, LayerIdx, Placement, Stage
 from radp.coordinator.gateway import RequestGateway
 from radp.worker.server import WorkerServer
+from tests._chain import wire_chain
 
 MODEL_ID = "HuggingFaceTB/SmolLM-135M"
 
@@ -58,6 +59,7 @@ def test_llama_distributed_generate_matches_local(
                 end_layer=int(stage.end_layer),
                 model_id=MODEL_ID,
             )
+    wire_chain(two_workers, placement)
 
     gw = RequestGateway(
         placement=placement, recovery={},

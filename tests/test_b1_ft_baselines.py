@@ -130,14 +130,14 @@ def test_resolve_excluding_covers_all_layers():
 
 
 @pytest.mark.slow
-def test_run_all_returns_all_four_lines():
-    """The unified driver generates the wired reference ONCE and runs all
-    four lines against it, returning a single JSON-serializable record."""
+def test_run_all_returns_every_line():
+    """The unified driver generates the wired reference ONCE and runs every
+    line against it, returning a single JSON-serializable record."""
     rec = run_all(prompt="The quick brown fox", max_tokens=12, kill_after_tokens=4)
 
     names = {l["name"] for l in rec["lines"]}
     assert names == {
-        "RADP-surgical", "RADP-full-replay", "reactive-replacement", "B0-abort",
+        "RADP-surgical", "RADP-full-replay", "RADP-replicate", "reactive-replacement", "B0-abort",
     }
     for line in rec["lines"]:
         assert set(line) >= {

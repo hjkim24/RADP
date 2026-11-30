@@ -23,6 +23,7 @@ from radp.common.protocol import WorkerClient
 from radp.common.types import DeviceId, LayerIdx, Placement, RecoveryTable, Stage
 from radp.coordinator.gateway import RequestGateway
 from radp.worker.server import WorkerServer
+from tests._chain import wire_chain
 
 MODEL_ID = "facebook/opt-125m"
 
@@ -67,6 +68,7 @@ def _deploy(addrs: dict[DeviceId, str], placement: Placement, recovery: Recovery
                 end_layer=int(stage.end_layer),
                 model_id=MODEL_ID,
             )
+    wire_chain(addrs, placement)
     for j, k in recovery.items():
         j_stage = next(s for s in placement if s.device == j)
         with WorkerClient(addrs[k]) as client:
