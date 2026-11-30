@@ -195,6 +195,13 @@ class _CoordDispatcher:
                 request_id, position, e,
             )
 
+    def drain(self, timeout: float) -> None:
+        """Block until every mirror/KV push queued so far has been sent.
+        The mirror executor is single-threaded FIFO, so a no-op queued
+        behind them finishes last."""
+        with contextlib.suppress(Exception):
+            self._mirror_exec.submit(lambda: None).result(timeout=timeout)
+
     def close(self) -> None:
         self._mirror_exec.shutdown(wait=False, cancel_futures=True)
         self._result_exec.shutdown(wait=False, cancel_futures=True)
@@ -219,6 +226,13 @@ _MirrorDispatcher = _CoordDispatcher
 # can retarget the position without restarting the worker:
 #   {"start": 16, "end": 17, "position": 8}
 # Fires once (removes the file), matching the single-fault recovery model.
+# Optional "action": "raise" (default) crashes the RunStage call at
+# `position`. "exit" lets `position` finish, waits for its mirror and parity
+# KV pushes to reach the coord, then ends the worker process (os._exit(1);
+# systemd restarts it 5 s later). Arming a DOWNSTREAM stage with "exit" at
+# P-1 and an upstream one with "raise" at P gives a true double failure: the
+# sync chain stops at the upstream crash, and the coordinator only finds the
+# second victim when recovery's FetchKV to it is refused.
 _FAULT_SPEC_PATH = os.environ.get("RADP_FAULT_SPEC", "/tmp/radp_fault.json")
 
 
@@ -231,6 +245,8 @@ def _maybe_inject_fault(
         with open(_FAULT_SPEC_PATH) as f:
             spec = json.load(f)
     except (FileNotFoundError, ValueError):
+        return
+    if spec.get("action", "raise") != "raise":
         return
     if (
         int(request.start_layer) == int(spec["start"])
@@ -251,6 +267,38 @@ def _maybe_inject_fault(
             f"stage[{request.start_layer}..{request.end_layer}] "
             f"pos={request.position}"
         )
+
+
+def _armed_exit(request: Any, replay_only: bool) -> bool:
+    """True iff an "exit" fault is armed for this (stage, position)."""
+    if replay_only or not os.environ.get("RADP_FAULT_INJECTION"):
+        return False
+    try:
+        with open(_FAULT_SPEC_PATH) as f:
+            spec = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return False
+    return (
+        spec.get("action") == "exit"
+        and int(request.start_layer) == int(spec["start"])
+        and int(request.end_layer) == int(spec["end"])
+        and int(request.position) == int(spec["position"])
+    )
+
+
+def _exit_after_pushes(dispatcher: Any) -> None:
+    """Background: flush this position's pushes to the coord, then die.
+    The short sleep lets gRPC put the RunStage response on the wire first,
+    so the predecessor sees `position` succeed."""
+    def _go() -> None:
+        if dispatcher is not None:
+            dispatcher.drain(timeout=5.0)
+        time.sleep(0.05)
+        with contextlib.suppress(OSError):
+            os.remove(_FAULT_SPEC_PATH)  # fire once
+        log.warning("injected process exit after armed position")
+        os._exit(1)
+    threading.Thread(target=_go, name="fault-exit", daemon=True).start()
 
 
 class _AsyncChainDispatcher:
@@ -460,6 +508,7 @@ class _WorkerServicer(radp_pb2_grpc.WorkerServiceServicer):  # type: ignore[misc
             self._request_lock(int(request.request_id))
             if async_chain and not replay_only else None
         )
+        exit_after = _armed_exit(request, replay_only)
         if request_lock is not None:
             request_lock.acquire()
         try:
@@ -469,6 +518,8 @@ class _WorkerServicer(radp_pb2_grpc.WorkerServiceServicer):  # type: ignore[misc
         finally:
             if request_lock is not None:
                 request_lock.release()
+            if exit_after:
+                _exit_after_pushes(self._mirror)
 
     def _maybe_push_parity_kv(self, request: Any, replay_only: bool) -> None:
         """Parity KV push (Task 4): after a non-head stage runs, ship each

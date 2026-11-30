@@ -83,6 +83,9 @@ _WORKER_DROPIN = f"{_WORKER_DROPIN_DIR}/parity.conf"
 _PARITY_LOG_MARKER = "PARITY reconstruct:"
 _REPLICATE_LOG_MARKER = "REPLICATE reconstruct:"
 _RAID6_LOG_MARKER = "RAID-6 reconstruct:"
+# Logged by the gateway when recovery finds an unmarked second victim on
+# FetchKV (second_failure="exit").
+_SECOND_FAILURE_LOG_MARKER = "treating it as a second failure"
 
 
 # ---------------------------------------------------------------------------
@@ -242,10 +245,16 @@ def restart_coordinator_and_wait(
     )
 
 
-def arm_fault(victim_host: str, start: int, end: int, position: int) -> None:
+def arm_fault(
+    victim_host: str, start: int, end: int, position: int, action: str = "raise",
+) -> None:
+    """action "raise": crash the RunStage call at `position`. "exit": finish
+    `position`, flush its pushes, then end the worker process (see
+    radp/worker/server.py `_FAULT_SPEC_PATH`)."""
     _ansible(
         victim_host, "-m", "copy", "-a",
-        f'content={{"start":{start},"end":{end},"position":{position}}}\n '
+        f'content={{"start":{start},"end":{end},"position":{position},'
+        f'"action":"{action}"}}\n '
         f"dest=/tmp/radp_fault.json",
     )
 
@@ -809,9 +818,18 @@ def run_reactive_replacement_trial(
 def run_raid6_trial(
     stub_factory: Any, *, position: int, prompt: str, max_tokens: int,
     reference: str | None, coord: str, coord_host: str, coord_ssh: str,
-    ssh_key: str,
+    ssh_key: str, second_failure: str = "mark",
+    victims: list[str] | None = None,
 ) -> dict[str, Any]:
     """RAID-6 (k=2) double-victim measurement at failure position P.
+
+    ``second_failure="exit"`` (2026-12-01) makes the double failure real:
+    nothing is pre-marked; the upstream victim crashes at P and the
+    downstream one ends its process right after finishing P-1, so the
+    coordinator learns of it only when recovery's FetchKV is refused. The
+    legacy ``"mark"`` path below is what the September data used.
+    ``victims`` (two device ids) overrides the live pick, e.g. to measure a
+    pair `pick_two_interior_victims` would skip (tail stage, victim-is-backup).
 
     Structural model is ``run_reactive_replacement_trial``: fetch the LIVE
     placement after this trial's OWN restart (the fleet solve is only
@@ -842,14 +860,26 @@ def run_raid6_trial(
     """
     reset_wall = restart_coordinator_and_wait(coord_host, coord_ssh, ssh_key)
     cluster = fetch_cluster(coord)
-    (v1_dev, v1s, v1e), (v2_dev, v2s, v2e) = pick_two_interior_victims(
-        cluster.get("placement", []), cluster.get("recovery"))
+    if victims:
+        by_dev = {s["device"]: s for s in cluster.get("placement", [])}
+        picked = sorted(
+            ((v, int(by_dev[v]["start"]), int(by_dev[v]["end"])) for v in victims),
+            key=lambda t: t[1],
+        )
+    else:
+        picked = pick_two_interior_victims(
+            cluster.get("placement", []), cluster.get("recovery"))
+    (v1_dev, v1s, v1e), (v2_dev, v2s, v2e) = picked  # v1 is upstream
 
     clear_all_failures(coord)
-    mark_device_dead(coord, v1_dev)
-    mark_device_dead(coord, v2_dev)
-    arm_fault(v1_dev, v1s, v1e, position)
-    arm_fault(v2_dev, v2s, v2e, position)
+    if second_failure == "exit":
+        arm_fault(v1_dev, v1s, v1e, position)
+        arm_fault(v2_dev, v2s, v2e, position - 1, action="exit")
+    else:
+        mark_device_dead(coord, v1_dev)
+        mark_device_dead(coord, v2_dev)
+        arm_fault(v1_dev, v1s, v1e, position)
+        arm_fault(v2_dev, v2s, v2e, position)
 
     stub = stub_factory()
     rec = _bench_one_request(stub, prompt, max_tokens=max_tokens)
@@ -875,6 +905,8 @@ def run_raid6_trial(
         None,
     )
     raid6_branch_ran = raid6_branch_log is not None
+    second_found_on_fetch = any(
+        _SECOND_FAILURE_LOG_MARKER in line for line in coord_log.splitlines())
 
     row = {
         "mode": "raid6",
@@ -896,12 +928,18 @@ def run_raid6_trial(
         "sequence_match": seq_match,
         "raid6_branch_ran": raid6_branch_ran,
         "raid6_branch_log": raid6_branch_log,
+        "second_failure": second_failure,
+        "second_found_on_fetch": second_found_on_fetch,
         "text_tokens": rec["text_tokens"],
         "reset_wall_seconds": reset_wall,
         "tbt_seconds_each": [round(x, 4) for x in tbt],
         "decoded_text": rec["decoded_text"],
     }
     valid = fired and recovery_visible and seq_match and raid6_branch_ran
+    if second_failure == "exit":
+        # both faults must fire and the second victim must be found by
+        # recovery itself (FetchKV), not by a pre-mark or heartbeat
+        valid = valid and v1_fired and v2_fired and second_found_on_fetch
     log.info(
         "%-11s P=%-2d  TTR=%.3fs (%.1fx median, step %d)  v1_fired=%s v2_fired=%s "
         "seq_match=%s raid6_branch=%s%s  %s",
@@ -917,7 +955,8 @@ def run(
     *, coord: str, coord_host: str, coord_ssh: str, ssh_key: str,
     victim_host: str, victim_stage: tuple[int, int], positions: list[int],
     modes: list[str], prompt: str, max_tokens: int, out_name: str,
-    repeats: int = 1,
+    repeats: int = 1, second_failure: str = "mark",
+    raid6_victims: list[str] | None = None,
 ) -> dict[str, Any]:
     def stub_factory() -> Any:
         ch = grpc.insecure_channel(coord, options=_GRPC_OPTIONS)
@@ -937,8 +976,21 @@ def run(
     # inside the first mode's first trial anyway, but we want the reference in
     # full_replay-neutral state, so schedule once and capture it.
     set_recovery_mode(coord_host, "full_replay")
-    restart_coordinator_and_wait(coord_host, coord_ssh, ssh_key)
-    ref = _bench_one_request(stub_factory(), prompt, max_tokens=max_tokens)
+    # set_worker_parity just restarted every worker, so the first prefill runs
+    # on cold CUDA contexts and can blow the worker's 10 s chain-hop deadline
+    # (2026-11-30: on-6→on-2 DEADLINE_EXCEEDED, reference aborted). That
+    # spurious failure also leaves a dead stage in the gateway, so retry once
+    # after a fresh coordinator restart rather than on the degraded plan.
+    for attempt in (1, 2):
+        restart_coordinator_and_wait(coord_host, coord_ssh, ssh_key)
+        try:
+            ref = _bench_one_request(stub_factory(), prompt, max_tokens=max_tokens)
+            break
+        except grpc.RpcError as exc:
+            if attempt == 2:
+                raise
+            log.warning("reference request failed (cold workers?); "
+                        "restarting coordinator and retrying: %s", exc)
     reference = ref["decoded_text"]
     log.info("reference (%d tok): %r", ref["text_tokens"], reference)
 
@@ -981,6 +1033,8 @@ def run(
                         max_tokens=max_tokens, reference=reference,
                         coord=coord, coord_host=coord_host,
                         coord_ssh=coord_ssh, ssh_key=ssh_key,
+                        second_failure=second_failure,
+                        victims=raid6_victims,
                     )
                 return run_trial(
                     stub_factory, mode=mode, position=p, prompt=prompt,
@@ -1080,6 +1134,16 @@ def main() -> None:
              "trial, via `pick_two_interior_victims`), same as "
              "reactive_replacement ignores them for its own live pick.",
     )
+    p.add_argument(
+        "--second-failure", choices=["mark", "exit"], default="mark",
+        help="raid6 only. mark: pre-mark both victims dead (September data). "
+             "exit: real double failure, the downstream victim ends its "
+             "process after P-1 and recovery must find it on FetchKV.",
+    )
+    p.add_argument(
+        "--raid6-victims", default="",
+        help="raid6 only: two device ids, e.g. on-2,ao-2 (default: live pick).",
+    )
     p.add_argument("--prompt", default="The quick brown fox")
     p.add_argument("--max-tokens", type=int, default=0,
                    help="0 = max(positions)+4")
@@ -1102,6 +1166,8 @@ def main() -> None:
         positions=positions, modes=modes,
         prompt=args.prompt, max_tokens=max_tokens, out_name=out_name,
         repeats=args.repeats,
+        second_failure=args.second_failure,
+        raid6_victims=[v for v in args.raid6_victims.split(",") if v] or None,
     )
 
 
