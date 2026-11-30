@@ -375,6 +375,7 @@ class Scheduler:
                 # backup scope narrows with it and nodes dropped for being
                 # slow stop being usable as backup hosts.
                 backup_hosts=self.spec.backup_hosts,
+                max_backups_per_host=self.spec.max_backups_per_host,
                 optimization_mode=self.spec.optimization_mode,
                 blend_alpha=self.spec.blend_alpha,
                 hop_overhead_seconds=self.spec.hop_overhead_seconds,

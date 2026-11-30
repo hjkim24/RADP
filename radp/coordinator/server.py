@@ -94,6 +94,10 @@ class CoordinatorConfig:
     # is a post-fault DP re-solve over survivors rather than a pre-placed
     # backup. Mirrors ClusterSpec.backup_placement (radp/common/types.py).
     backup_placement: bool = True
+    # Cap on backups per host (None = no cap). Mirrors
+    # ClusterSpec.max_backups_per_host; in manual mode the YAML recovery
+    # table is checked against it at load time.
+    max_backups_per_host: int | None = None
     # throughput | latency | blended — see ClusterSpec.optimization_mode.
     # Default throughput matches the legacy behavior (max_stage minimization
     # + inline TBT_SLO constraint), which is correct for steady-state pipelined
@@ -165,6 +169,18 @@ class CoordinatorConfig:
         recovery: RecoveryTable = {
             DeviceId(k): DeviceId(v) for k, v in recovery_raw.items()
         }
+        # 0 / null / absent = no cap
+        max_backups_per_host = int(coord.get("max_backups_per_host") or 0) or None
+        if max_backups_per_host is not None:
+            per_host: dict[DeviceId, list[DeviceId]] = {}
+            for j, k in recovery.items():
+                per_host.setdefault(k, []).append(j)
+            over = {k: v for k, v in per_host.items() if len(v) > max_backups_per_host}
+            if over:
+                raise ValueError(
+                    f"recovery table puts more than {max_backups_per_host} "
+                    f"backup(s) on a host: {over}"
+                )
         slo = coord.get("slo") or {}
         profiling = coord.get("profiling") or {}
         schedule_mode = str(coord.get("schedule_mode", "manual")).lower()
@@ -196,6 +212,7 @@ class CoordinatorConfig:
             activation_bytes=int(coord.get("activation_bytes", 0)),
             eager_backup=bool(coord.get("eager_backup", True)),
             backup_placement=bool(coord.get("backup_placement", True)),
+            max_backups_per_host=max_backups_per_host,
             optimization_mode=str(coord.get("optimization_mode", "throughput")),
             blend_alpha=float(coord.get("blend_alpha", 0.0)),
             hop_overhead_seconds=float(coord.get("hop_overhead_seconds", 0.0)),
@@ -680,6 +697,7 @@ class CoordinatorServer:
             eager_backup=self.config.eager_backup,
             backup_placement=(self.config.backup_placement
                               if backup_placement is None else backup_placement),
+            max_backups_per_host=self.config.max_backups_per_host,
             optimization_mode=self.config.optimization_mode,
             blend_alpha=self.config.blend_alpha,
             hop_overhead_seconds=self.config.hop_overhead_seconds,
@@ -701,6 +719,7 @@ class CoordinatorServer:
                 "blend_alpha": self.config.blend_alpha,
                 "eager_backup": self.config.eager_backup,
                 "backup_placement": self.config.backup_placement,
+                "max_backups_per_host": self.config.max_backups_per_host,
                 "activation_bytes": activation_bytes,
                 "hop_overhead_seconds": self.config.hop_overhead_seconds,
                 "target_concurrency": self.config.target_concurrency,

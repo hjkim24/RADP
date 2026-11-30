@@ -93,6 +93,11 @@ def determine_recovery_table(
     # that peer cannot actually hold all of them.
     reserved: dict[DeviceId, int] = {d.id: 0 for d in hosts}
 
+    if spec.max_backups_per_host is not None:
+        return _capped_recovery_table(
+            spec, placement_by_device, hosts, self_usage, spec.max_backups_per_host
+        )
+
     recovery: RecoveryTable = {}
     for j in spec.devices:
         j_stage = placement_by_device.get(j.id)
@@ -146,4 +151,80 @@ def determine_recovery_table(
         recovery[j.id] = best_k
         reserved[best_k] += j_stage_bytes
 
+    return recovery
+
+
+def _capped_recovery_table(
+    spec: ClusterSpec,
+    placement_by_device: dict[DeviceId, Stage],
+    hosts: list[DeviceProfile],
+    self_usage: dict[DeviceId, int],
+    cap: int,
+) -> RecoveryTable:
+    """R with at most ``cap`` backups per host (ClusterSpec.max_backups_per_host).
+
+    Same per-pair cost and memory rule as the greedy pass, but a depth-first
+    search: stages with the fewest viable hosts go first, each tries its hosts
+    cheapest-first, and a dead end backtracks. Returns the first complete
+    assignment, so it is cost-greedy, not cost-optimal.
+    ponytail: exponential worst case; fine for the <=8-device fleets the
+    scheduler enumerates, swap in a min-cost matching if fleets grow.
+    """
+    if cap < 1:
+        raise ValueError(f"max_backups_per_host must be >= 1, got {cap}")
+
+    def budget(k: DeviceProfile) -> int:
+        return (k.free_memory_bytes or k.total_memory_bytes) - self_usage[k.id]
+
+    sources: list[tuple[DeviceId, int, list[tuple[float, DeviceProfile]]]] = []
+    for j in spec.devices:
+        j_stage = placement_by_device.get(j.id)
+        if j_stage is None:
+            continue
+        j_bytes = self_usage[j.id]
+        j_layers = list(range(j_stage.start_layer, j_stage.end_layer + 1))
+        cands = sorted(
+            (
+                (
+                    estimate_download_time(spec, j_bytes, k.id, j.id)
+                    + estimate_recompute_time(spec, j_layers, k.id),
+                    k,
+                )
+                for k in hosts
+                if k.id != j.id and budget(k) >= j_bytes
+            ),
+            key=lambda c: c[0],
+        )
+        sources.append((j.id, j_bytes, cands))
+    sources.sort(key=lambda s: len(s[2]))
+
+    count: dict[DeviceId, int] = {h.id: 0 for h in hosts}
+    reserved: dict[DeviceId, int] = {h.id: 0 for h in hosts}
+    recovery: RecoveryTable = {}
+
+    def place(i: int) -> bool:
+        if i == len(sources):
+            return True
+        j, j_bytes, cands = sources[i]
+        for _, k in cands:
+            if count[k.id] >= cap:
+                continue
+            # Eager backups coexist in memory; lazy ones only at failure time.
+            if spec.eager_backup and budget(k) - reserved[k.id] < j_bytes:
+                continue
+            recovery[j] = k.id
+            count[k.id] += 1
+            reserved[k.id] += j_bytes
+            if place(i + 1):
+                return True
+            del recovery[j]
+            count[k.id] -= 1
+            reserved[k.id] -= j_bytes
+        return False
+
+    if not place(0):
+        raise NoRecoveryError(
+            f"No backup mapping with at most {cap} backup(s) per host fits "
+            f"memory for every stage."
+        )
     return recovery

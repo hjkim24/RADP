@@ -170,6 +170,16 @@ class ClusterSpec:
     ({}), the DP solves Ψ with no backup burden, and a stage failure has no
     backup to promote (reactive re-placement baseline). Default True keeps every
     existing run unchanged."""
+    max_backups_per_host: int | None = None
+    """Cap on how many stages may keep their backup on one host.
+
+    ``None`` (default) = no cap, the historical greedy behaviour every prior
+    run measured. ``1`` gives each stage a distinct backup host, so no host
+    carries two backups: the 350M run had every non-head backup on one Nano
+    and a double failure there had to cold-load a second stage (30.3 s).
+    Under a cap, R is found by a small backtracking search instead of the
+    plain greedy pass, because greedy-with-cap can strand the last stage
+    with only itself left as a host."""
     backup_hosts: list[DeviceProfile] | None = None
     """Devices eligible to host a backup, if wider than ``devices``.
 

@@ -62,6 +62,12 @@ coord_web_port: 8080
 #            coordinator deploys exactly what you specify.
 schedule_mode: "auto"
 
+# At most this many stages keep their backup on one host (0 = no cap, the
+# historical behaviour). 1 = every stage gets a distinct backup host, so a
+# double failure never has to cold-load a second stage on one board. In
+# manual mode the coordinator refuses a cluster_recovery that breaks the cap.
+max_backups_per_host: 0
+
 # SLO bounds used as DP constraints (auto mode only; ignored in manual)
 slo_ttft_seconds: 0.3
 slo_tbt_seconds: 0.1

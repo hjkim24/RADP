@@ -75,3 +75,46 @@ def test_raises_when_no_peer_has_capacity() -> None:
     ]
     with pytest.raises(NoRecoveryError):
         determine_recovery_table(spec, placement)
+
+
+def _hetero_placement(spec: ClusterSpec) -> Placement:
+    fast, mid, slow = spec.devices
+    return [
+        Stage(LayerIdx(1), LayerIdx(2), fast.id),
+        Stage(LayerIdx(3), LayerIdx(4), mid.id),
+        Stage(LayerIdx(5), LayerIdx(6), slow.id),
+    ]
+
+
+def test_cap_one_spreads_backups(heterogeneous_spec_3x6: ClusterSpec) -> None:
+    """Uncapped, mid and slow both land on `fast` (see test above). With
+    max_backups_per_host=1 every host carries one backup. Plain greedy with a
+    cap would strand `slow` (fast->mid, mid->fast leaves only itself); the
+    backtracking search must still find the 3-cycle."""
+    from dataclasses import replace
+
+    spec = replace(heterogeneous_spec_3x6, max_backups_per_host=1)
+    R = determine_recovery_table(spec, _hetero_placement(spec))
+    assert set(R) == {d.id for d in spec.devices}
+    assert all(j != k for j, k in R.items())
+    assert len(set(R.values())) == len(R)
+
+
+def test_cap_none_keeps_greedy(heterogeneous_spec_3x6: ClusterSpec) -> None:
+    R = determine_recovery_table(heterogeneous_spec_3x6, _hetero_placement(heterogeneous_spec_3x6))
+    assert list(R.values()).count(heterogeneous_spec_3x6.devices[0].id) == 2
+
+
+def test_cap_two_stages_swap_and_rejects_zero(homogeneous_spec_2x4: ClusterSpec) -> None:
+    """Two stages under cap 1 must swap backups; a cap below 1 is rejected."""
+    from dataclasses import replace
+
+    d1, d2 = homogeneous_spec_2x4.devices
+    placement: Placement = [
+        Stage(LayerIdx(1), LayerIdx(2), d1.id),
+        Stage(LayerIdx(3), LayerIdx(4), d2.id),
+    ]
+    R = determine_recovery_table(replace(homogeneous_spec_2x4, max_backups_per_host=1), placement)
+    assert R == {d1.id: d2.id, d2.id: d1.id}
+    with pytest.raises(ValueError):
+        determine_recovery_table(replace(homogeneous_spec_2x4, max_backups_per_host=0), placement)
