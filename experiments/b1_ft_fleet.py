@@ -35,6 +35,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
+import random
 import shutil
 import statistics
 import subprocess
@@ -259,6 +261,13 @@ def arm_fault(
     )
 
 
+def disarm_all_faults() -> None:
+    """Remove any armed fault spec from every worker. A trial that dies
+    between arming and firing would otherwise leave a crash/exit armed for a
+    later, unrelated trial."""
+    _ansible("workers", "-m", "file", "-a", "path=/tmp/radp_fault.json state=absent")
+
+
 def fault_fired(victim_host: str) -> bool:
     """The hook removes the file when it fires — absence == fired."""
     cp = _ansible(victim_host, "-m", "stat", "-a", "path=/tmp/radp_fault.json")
@@ -268,18 +277,39 @@ def fault_fired(victim_host: str) -> bool:
 def fetch_coordinator_log(coord_ssh: str, ssh_key: str) -> str:
     """Fetch the coordinator's journal since its last restart. Every trial
     (see ``run_trial``) restarts the coordinator before its one request, so
-    "since last restart" == "since this trial started". Reuses the exact
-    ssh invocation style from ``restart_coordinator_and_wait``."""
+    "since last restart" == "since this trial started".
+
+    Branch-ran gates read markers from this text, so an empty result must
+    never pass silently as "branch did not run" (2026-12-01: one ssh never
+    reached sshd and a valid RAID-6 trial was scored as a surgical
+    fallback). On the coordinator host itself (the overnight driver runs on
+    ax-1) the journal is read locally; otherwise over ssh. Either way an
+    empty or failed read is retried, then raised so the trial is redone."""
     probe = (
         'START=$(systemctl show radp-coordinator -p ActiveEnterTimestamp --value); '
         'journalctl -u radp-coordinator --no-pager --since "$START" 2>/dev/null'
     )
-    cp = subprocess.run(
-        ["ssh", "-i", ssh_key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-         "-o", "StrictHostKeyChecking=no", coord_ssh, probe],
-        capture_output=True, text=True, timeout=30,
+    local = (
+        shutil.which("journalctl") is not None
+        and subprocess.run(["systemctl", "cat", "radp-coordinator"],
+                           capture_output=True).returncode == 0
     )
-    return cp.stdout
+    cmd = (["bash", "-c", probe] if local else
+           ["ssh", "-i", ssh_key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "StrictHostKeyChecking=no", coord_ssh, probe])
+    last = ""
+    for attempt in range(5):
+        try:
+            cp = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                                stdin=subprocess.DEVNULL)
+            if cp.returncode == 0 and cp.stdout.strip():
+                return cp.stdout
+            last = f"rc={cp.returncode} stderr={cp.stderr.strip()[:200]!r}"
+        except subprocess.TimeoutExpired:
+            last = "timed out"
+        log.warning("coordinator log fetch attempt %d/5 failed (%s)", attempt + 1, last)
+        time.sleep(3)
+    raise RuntimeError(f"coordinator log fetch failed: {last}")
 
 
 def _parity_branch_ran(log_text: str) -> bool:
@@ -676,6 +706,7 @@ def run_trial(
         expected_idx, fired, seq_match, note,
         "OK" if valid else "!! INVALID",
     )
+    row["valid"] = bool(valid)
     return row
 
 
@@ -948,6 +979,7 @@ def run_raid6_trial(
         "" if raid6_branch_ran else " (FELL BACK TO SURGICAL)",
         "OK" if valid else "!! INVALID",
     )
+    row["valid"] = bool(valid)
     return row
 
 
@@ -957,6 +989,7 @@ def run(
     modes: list[str], prompt: str, max_tokens: int, out_name: str,
     repeats: int = 1, second_failure: str = "mark",
     raid6_victims: list[str] | None = None,
+    shuffle_seed: int | None = None, checkpoint: str | None = None,
 ) -> dict[str, Any]:
     def stub_factory() -> Any:
         ch = grpc.insecure_channel(coord, options=_GRPC_OPTIONS)
@@ -1005,60 +1038,98 @@ def run(
     # flag if a fleet ever diverges the two.
     victim_device = victim_host
 
+    # Trial order: repeat-major. With --shuffle-seed every repeat visits all
+    # (mode, position) cells in its own shuffled order, so slow drift (heat,
+    # clocks, network) spreads across modes instead of loading one of them.
+    order: list[tuple[int, str, int]] = []
+    for rep in range(repeats):
+        cells = [(m, p) for m in modes for p in positions]
+        if shuffle_seed is not None:
+            random.Random(shuffle_seed * 1000 + rep).shuffle(cells)
+        order += [(rep, m, p) for m, p in cells]
+
+    # --checkpoint: every finished trial is appended (one JSON line, fsync'd)
+    # and a rerun skips the (mode, position, repeat) keys already there, so an
+    # overnight sweep survives a crash or a reboot of the driver host.
     trials: list[dict[str, Any]] = []
-    for mode in modes:
-        if mode != "reactive_replacement":
+    done: set[tuple[str, int, int]] = set()
+    if checkpoint and os.path.exists(checkpoint):
+        with open(checkpoint) as f:
+            for line in f:
+                if line.strip():
+                    row = json.loads(line)
+                    trials.append(row)
+                    done.add((row["mode"], int(row["position"]), int(row["repeat"])))
+        log.info("checkpoint %s: %d trial(s) already done, resuming", checkpoint, len(done))
+
+    def _save(row: dict[str, Any]) -> None:
+        trials.append(row)
+        if checkpoint:
+            with open(checkpoint, "a") as f:
+                f.write(json.dumps(row) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+    current_mode: str | None = None
+    for i, (rep, mode, p) in enumerate(order):
+        if (mode, p, rep) in done:
+            continue
+        log.info("=== trial %d/%d  mode=%s P=%d repeat=%d", i + 1, len(order), mode, p, rep)
+        if mode != current_mode and mode != "reactive_replacement":
             # raid6 is gateway "parity" recovery with k=2 — "raid6" itself is
-            # a driver-level mode name, not a valid RADP_RECOVERY_MODE value
-            # (the gateway only knows full_replay/surgical/parity/replicate).
-            # parity_k is reset EVERY mode (not just raid6) so a previous
-            # raid6 run's k=2 drop-in can never silently leak into a later
-            # single-victim parity/replicate measurement in the same or a
-            # subsequent sweep.
+            # a driver-level mode name, not a valid RADP_RECOVERY_MODE value.
+            # parity_k is reset on every mode switch so a raid6 k=2 drop-in
+            # never leaks into a single-victim parity/replicate trial. Both
+            # drop-ins take effect at the trial's own coordinator restart.
             set_recovery_mode(coord_host, "parity" if mode == "raid6" else mode)
             set_parity_k(coord_host, 2 if mode == "raid6" else 1)
-        for rep, p in [(r_, p_) for r_ in range(repeats) for p_ in positions]:
-            def _dispatch() -> dict[str, Any]:
-                if mode == "reactive_replacement":
-                    return run_reactive_replacement_trial(
-                        stub_factory, position=p, prompt=prompt,
-                        max_tokens=max_tokens, victim_host=victim_host,
-                        victim_stage=victim_stage, victim_device=victim_device,
-                        coord=coord, coord_host=coord_host,
-                        coord_ssh=coord_ssh, ssh_key=ssh_key,
-                    )
-                if mode == "raid6":
-                    return run_raid6_trial(
-                        stub_factory, position=p, prompt=prompt,
-                        max_tokens=max_tokens, reference=reference,
-                        coord=coord, coord_host=coord_host,
-                        coord_ssh=coord_ssh, ssh_key=ssh_key,
-                        second_failure=second_failure,
-                        victims=raid6_victims,
-                    )
-                return run_trial(
-                    stub_factory, mode=mode, position=p, prompt=prompt,
-                    max_tokens=max_tokens, victim_host=victim_host,
-                    victim_stage=victim_stage, reference=reference,
-                    coord_host=coord_host, coord_ssh=coord_ssh, ssh_key=ssh_key,
-                )
+        current_mode = mode
 
-            # A trial lost to a VPN flap gets one retry, then is recorded as
-            # an error row (fired=False keeps it out of the fits) so the sweep
-            # finishes and writes its JSON instead of dying mid-run.
-            for attempt in (1, 2):
-                try:
-                    row = _dispatch(); row["repeat"] = rep
-                    trials.append(row)
-                    break
-                except (RuntimeError, TimeoutError, OSError, grpc.RpcError) as exc:
-                    log.warning("trial mode=%s P=%d attempt %d/2 failed: %s",
-                                mode, p, attempt, exc)
-                    if attempt == 2:
-                        trials.append({"mode": mode, "position": p, "repeat": rep,
-                                       "fired": False, "error": str(exc)})
-                    else:
-                        time.sleep(120)
+        def _dispatch() -> dict[str, Any]:
+            if mode == "reactive_replacement":
+                return run_reactive_replacement_trial(
+                    stub_factory, position=p, prompt=prompt,
+                    max_tokens=max_tokens, victim_host=victim_host,
+                    victim_stage=victim_stage, victim_device=victim_device,
+                    coord=coord, coord_host=coord_host,
+                    coord_ssh=coord_ssh, ssh_key=ssh_key,
+                )
+            if mode == "raid6":
+                return run_raid6_trial(
+                    stub_factory, position=p, prompt=prompt,
+                    max_tokens=max_tokens, reference=reference,
+                    coord=coord, coord_host=coord_host,
+                    coord_ssh=coord_ssh, ssh_key=ssh_key,
+                    second_failure=second_failure,
+                    victims=raid6_victims,
+                )
+            return run_trial(
+                stub_factory, mode=mode, position=p, prompt=prompt,
+                max_tokens=max_tokens, victim_host=victim_host,
+                victim_stage=victim_stage, reference=reference,
+                coord_host=coord_host, coord_ssh=coord_ssh, ssh_key=ssh_key,
+            )
+
+        # One retry, then an error row (fired=False keeps it out of the fits)
+        # so an unattended sweep always moves on and writes its JSON. Any
+        # exception counts: a crash here must not end an overnight run.
+        for attempt in (1, 2):
+            try:
+                disarm_all_faults()
+                row = _dispatch()
+                row["repeat"] = rep
+                _save(row)
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("trial mode=%s P=%d repeat=%d attempt %d/2 failed: %r",
+                            mode, p, rep, attempt, exc)
+                if attempt == 2:
+                    _save({"mode": mode, "position": p, "repeat": rep,
+                           "fired": False, "valid": False, "error": repr(exc)})
+                else:
+                    time.sleep(120)
+    with contextlib.suppress(Exception):
+        disarm_all_faults()
 
     # Linear fits over VALID trials only. For "parity" / "replicate" / "raid6",
     # validity additionally requires the real (non-surgical-fallback) branch
@@ -1079,7 +1150,10 @@ def run(
                    if t["mode"] == mode and t["fired"] and t["recovery_visible"] and t["sequence_match"]
                    and (mode != "parity" or t["parity_branch_ran"])
                    and (mode != "replicate" or t["replicate_branch_ran"])
-                   and (mode != "raid6" or t["raid6_branch_ran"])]
+                   and (mode != "raid6" or t["raid6_branch_ran"])
+                   and (mode != "raid6" or t.get("second_failure") != "exit"
+                        or (t["victim1_fired"] and t["victim2_fired"]
+                            and t["second_found_on_fetch"]))]
         if len(pts) >= 2:
             f = _linfit([p for p, _ in pts], [y for _, y in pts])
             fits[mode] = {**f, "n_points": len(pts)}
@@ -1095,7 +1169,8 @@ def run(
             "coord": coord, "model": _fleet_model_id(), "chain_mode": "sync",
             "victim_host": victim_host, "victim_stage": list(victim_stage),
             "positions": positions, "modes": modes, "max_tokens": max_tokens,
-            "prompt": prompt,
+            "prompt": prompt, "repeats": repeats, "shuffle_seed": shuffle_seed,
+            "second_failure": second_failure, "raid6_victims": raid6_victims,
         },
         "reference": {"text": reference, "tokens": ref["text_tokens"]},
         "trials": trials,
@@ -1144,6 +1219,10 @@ def main() -> None:
         "--raid6-victims", default="",
         help="raid6 only: two device ids, e.g. on-2,ao-2 (default: live pick).",
     )
+    p.add_argument("--shuffle-seed", type=int, default=None,
+                   help="shuffle (mode, position) order within each repeat")
+    p.add_argument("--checkpoint", default=None,
+                   help="JSONL file: append each trial, skip done ones on rerun")
     p.add_argument("--prompt", default="The quick brown fox")
     p.add_argument("--max-tokens", type=int, default=0,
                    help="0 = max(positions)+4")
@@ -1168,6 +1247,7 @@ def main() -> None:
         repeats=args.repeats,
         second_failure=args.second_failure,
         raid6_victims=[v for v in args.raid6_victims.split(",") if v] or None,
+        shuffle_seed=args.shuffle_seed, checkpoint=args.checkpoint,
     )
 
 
