@@ -261,6 +261,24 @@ def arm_fault(
     )
 
 
+def _code_version() -> str:
+    """Short commit of the checkout the driver runs from, "+dirty" if the
+    tree has uncommitted changes. The driver runs on the coordinator host
+    from the same checkout the coordinator was deployed from, so this is the
+    code that produced the row (2026-12-01: KV-CARE recovery changed to
+    streaming XOR; rows must be attributable to one implementation)."""
+    root = Path(__file__).resolve().parent.parent
+    try:
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain",
+                                "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        return (head or "unknown") + ("+dirty" if dirty else "")
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
 def disarm_all_faults() -> None:
     """Remove any armed fault spec from every worker. A trial that dies
     between arming and firing would otherwise leave a crash/exit armed for a
@@ -524,14 +542,15 @@ def _reconfigured_over_survivors(placement: list, victim_device: str) -> bool:
 def _linfit(xs: list[float], ys: list[float]) -> dict[str, float]:
     """Ordinary least squares y = intercept + slope * x."""
     n = len(xs)
+    nan = float("nan")
     if n < 2:
-        return {"intercept": float("nan"), "slope": float("nan")}
+        return {"intercept": nan, "slope": nan, "intercept_se": nan, "slope_se": nan}
     sx, sy = sum(xs), sum(ys)
     sxx = sum(x * x for x in xs)
     sxy = sum(x * y for x, y in zip(xs, ys))
     denom = n * sxx - sx * sx
-    if denom == 0:
-        return {"intercept": float("nan"), "slope": float("nan")}
+    if denom == 0:  # one distinct P (e.g. a single-position block): no fit
+        return {"intercept": nan, "slope": nan, "intercept_se": nan, "slope_se": nan}
     slope = (n * sxy - sx * sy) / denom
     intercept = (sy - slope * sx) / n
     # Standard errors (residual variance with n-2 dof) so a fit over repeated
@@ -1070,6 +1089,8 @@ def run(
                 f.flush()
                 os.fsync(f.fileno())
 
+    code_version = _code_version()
+    log.info("code version %s", code_version)
     current_mode: str | None = None
     for i, (rep, mode, p) in enumerate(order):
         if (mode, p, rep) in done:
@@ -1118,6 +1139,7 @@ def run(
                 disarm_all_faults()
                 row = _dispatch()
                 row["repeat"] = rep
+                row["code_version"] = code_version
                 _save(row)
                 break
             except Exception as exc:  # noqa: BLE001
@@ -1125,7 +1147,8 @@ def run(
                             mode, p, rep, attempt, exc)
                 if attempt == 2:
                     _save({"mode": mode, "position": p, "repeat": rep,
-                           "fired": False, "valid": False, "error": repr(exc)})
+                           "fired": False, "valid": False, "error": repr(exc),
+                           "code_version": code_version})
                 else:
                     time.sleep(120)
     with contextlib.suppress(Exception):
@@ -1171,6 +1194,7 @@ def run(
             "positions": positions, "modes": modes, "max_tokens": max_tokens,
             "prompt": prompt, "repeats": repeats, "shuffle_seed": shuffle_seed,
             "second_failure": second_failure, "raid6_victims": raid6_victims,
+            "code_version": code_version,
         },
         "reference": {"text": reference, "tokens": ref["text_tokens"]},
         "trials": trials,
