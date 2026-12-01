@@ -74,6 +74,46 @@ def _unreachable(e: grpc.RpcError) -> bool:
     return code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
 
 
+def _xor_fold(
+    acc: np.ndarray, buf: bytes, n_layers: int, n_slots: int,
+    n_heads: int, head_bytes: int,
+) -> None:
+    """XOR one survivor's LAYER-major ``export_kv`` bytes into the slot-major
+    accumulator ``acc`` (uint8, shape (rows, pad_bytes)), rows ``< n_slots``.
+
+    The survivor buffer is ``(n_layers, 2, n_heads, N, head_bytes)``; moving
+    the slot axis first gives, per slot, exactly the bytes
+    ``extract_kv_column`` folded into the parity blob. The XOR runs through
+    strided views, so no slot-major copy of the survivor is made."""
+    col_bytes = n_layers * 2 * n_heads * head_bytes
+    src = np.frombuffer(buf, dtype=np.uint8).reshape(
+        n_layers, 2, n_heads, -1, head_bytes)
+    dst = acc[:n_slots, :col_bytes]
+    dst.shape = (n_slots, n_layers, 2, n_heads, head_bytes)  # view or raise
+    dst ^= np.transpose(src, (3, 0, 1, 2, 4))[:n_slots]
+
+
+def _gf_fold(
+    acc: np.ndarray, buf: bytes, n_layers: int, n_slots: int,
+    n_heads: int, head_bytes: int, coeff: int, chunk: int = 64,
+) -> None:
+    """Q-side counterpart of :func:`_xor_fold`: XOR ``coeff · column`` (GF(2^8))
+    for one survivor into ``acc`` rows ``< n_slots``. The GF multiply builds
+    temporaries a few times its input, so it runs ``chunk`` slots at a time."""
+    from radp.coordinator.gf256 import gf_mul_scalar
+
+    col_bytes = n_layers * 2 * n_heads * head_bytes
+    src = np.transpose(
+        np.frombuffer(buf, dtype=np.uint8).reshape(
+            n_layers, 2, n_heads, -1, head_bytes),
+        (3, 0, 1, 2, 4))
+    dst = acc[:n_slots, :col_bytes]
+    dst.shape = (n_slots, n_layers, 2, n_heads, head_bytes)  # view or raise
+    for a in range(0, n_slots, chunk):
+        b = min(n_slots, a + chunk)
+        dst[a:b] ^= gf_mul_scalar(coeff, np.ascontiguousarray(src[a:b]))
+
+
 @dataclass
 class _RequestState:
     past_length: int        # tokens accumulated in worker KV cache for this request
@@ -1161,7 +1201,7 @@ class RequestGateway:
         LAYOUT: the parity blob and the workers' MirrorKV columns are
         SLOT-major (per absolute KV-slot, layers within a slot);
         ``export_kv``/``install_kv`` are LAYER-major (per layer, all
-        positions). :meth:`_xor_reconstruct_kv` reconciles the two.
+        positions). :func:`_xor_fold` reconciles the two.
 
         Cost: O(survivors) FetchKV + one LoadKV + one live position — no
         per-position replay. See design spec §10 (parity).
@@ -1238,7 +1278,28 @@ class RequestGateway:
         # chain stops at the first victim, so a second, downstream victim is
         # first seen here, as a survivor that does not answer. Treat it as the
         # second failure and reconstruct both via P+Q.
-        surv_kv: list[tuple[Stage, bytes]] = []
+        # Streaming XOR (2026-12-01): fetch one survivor, fold its columns into
+        # a running accumulator, drop its buffer, fetch the next. Peak memory is
+        # the accumulator (one widest column per slot) plus ONE survivor buffer
+        # instead of every survivor's KV at once — the buffered version held
+        # ~+685 MB on the coordinator at P=1024. Fetch order, gates and
+        # fallbacks are unchanged; nothing is promoted until all survivors
+        # were read, so a fallback still finds the cluster pristine.
+        #
+        # Survivors need NOT agree on their slot count: in the sync chain the
+        # stages UPSTREAM of the victim already appended the failed position
+        # P's KV, so they carry one slot MORE than the downstream ones. The
+        # dead stage crashed at the top of its RunStage, before appending P, so
+        # it holds exactly the slots every non-head stage shares — N = the
+        # minimum. KV is append-only, so folding each survivor into rows below
+        # the running minimum and reading only rows < N at the end is exact.
+        pad_bytes = max(
+            (int(st.end_layer) - int(st.start_layer) + 1)
+            for st in self.placement if int(st.start_layer) > 1
+        ) * 2 * n_heads * head_dim * itemsize
+        acc: np.ndarray | None = None
+        cap = 0
+        slot_counts: list[int] = []
         for s in survivors:
             try:
                 buf, _ = self._fetch_stage_kv(request_id, s, current_position)
@@ -1270,19 +1331,6 @@ class RequestGateway:
                 return self._recover_surgical(
                     request_id, head_stage, error, current_position
                 )
-            surv_kv.append((s, buf))
-
-        # Each survivor's own absolute KV-slot count comes from its byte length —
-        # FetchKV's num_positions only echoes the request. Survivors need NOT
-        # agree: in the sync chain the stages UPSTREAM of the victim already
-        # appended the failed position P's KV before the chain reached it, so
-        # they carry one slot MORE than the downstream ones. The dead stage
-        # crashed at the top of its RunStage, before appending P, so it holds
-        # exactly the slots every non-head stage shares — N = the minimum. The
-        # extra trailing slot(s) on the upstream survivors are sliced off during
-        # the XOR (see :meth:`_xor_reconstruct_kv`).
-        slot_counts: list[int] = []
-        for s, buf in surv_kv:
             n_l = int(s.end_layer) - int(s.start_layer) + 1
             bytes_per_slot = n_l * 2 * n_heads * head_dim * itemsize
             if bytes_per_slot == 0 or len(buf) % bytes_per_slot != 0:
@@ -1294,7 +1342,16 @@ class RequestGateway:
                 return self._recover_surgical(
                     request_id, head_stage, error, current_position
                 )
-            slot_counts.append(len(buf) // bytes_per_slot)
+            count = len(buf) // bytes_per_slot
+            slot_counts.append(count)
+            if acc is None:
+                cap = count
+                acc = np.zeros((cap, pad_bytes), dtype=np.uint8)
+            cap = min(cap, count)
+            if cap:
+                _xor_fold(acc, buf, n_l, cap, n_heads, head_dim * itemsize)
+            del buf
+
         if max(slot_counts) - min(slot_counts) > 1:
             # Only the upstream +1 skew is legal (upstream stages completed
             # position P, downstream ones never received it). A wider spread
@@ -1361,12 +1418,24 @@ class RequestGateway:
             raise
         self._rewire_chain()
 
-        # Reconstruct the dead stage's LAYER-major KV via slot-wise XOR.
-        dead_kv_bytes = self._xor_reconstruct_kv(
-            request_id, dead_key, surv_kv, n_slots,
-            n_heads=n_heads, head_dim=head_dim,
-            np_dtype=np_dtype, itemsize=itemsize,
+        # Finish the XOR with the parity blob, then slice out the dead stage's
+        # own column and convert it to LAYER-major for install_kv.
+        assert acc is not None
+        for slot in range(n_slots):
+            parity = self.parity_cache.get_parity(request_id, slot)
+            if parity is None:  # guarded by the completeness gate; defensive
+                raise RuntimeError(
+                    f"request={request_id} parity missing for slot {slot}"
+                )
+            pb = np.frombuffer(parity, dtype=np.uint8)
+            acc[slot, : pb.size] ^= pb
+        n_dead_layers = dead_key[1] - dead_key[0] + 1
+        dead_slot_bytes = n_dead_layers * 2 * n_heads * head_dim * itemsize
+        dead_kv_bytes = self._slot_major_to_layer_major(
+            np.ascontiguousarray(acc[:n_slots, :dead_slot_bytes]),
+            n_dead_layers, n_heads, head_dim, np_dtype,
         )
+        del acc
 
         backup_stage = next(
             (s for s in self.current_plan()
@@ -1456,73 +1525,12 @@ class RequestGateway:
         )
         return dead_layer_major.tobytes()
 
-    def _xor_reconstruct_kv(
-        self,
-        request_id: RequestId,
-        dead_key: tuple[int, int],
-        surv_kv: list[tuple[Stage, bytes]],
-        n_slots: int,
-        *,
-        n_heads: int,
-        head_dim: int,
-        np_dtype: Any,
-        itemsize: int,
-    ) -> bytes:
-        """Reconstruct the dead stage's LAYER-major KV bytes.
-
-        Each survivor's LAYER-major ``export_kv`` buffer reshapes to
-        ``(n_layers, 2, n_heads, N, head_dim)``; moving the slot axis to the
-        front (transpose ``(3, 0, 1, 2, 4)``) gives per-slot columns whose
-        byte layout is exactly what ``extract_kv_column`` pushed into the
-        parity blob. Per slot we XOR the survivors' columns into a copy of the
-        parity blob (uint8, zero-padded to the widest column) and slice out the
-        dead stage's own column. Reassembling slots and inverting the transpose
-        (``(1, 2, 3, 0, 4)``) yields LAYER-major bytes for ``install_kv``.
-
-        The transpose axis order is pinned by the bit-exact end-to-end test.
-        """
-        n_dead_layers = dead_key[1] - dead_key[0] + 1
-        dead_slot_bytes = n_dead_layers * 2 * n_heads * head_dim * itemsize
-
-        # Survivor LAYER-major -> per-slot uint8 rows [slot][column bytes].
-        surv_rows: list[np.ndarray] = []
-        for stage, buf in surv_kv:
-            n_l = int(stage.end_layer) - int(stage.start_layer) + 1
-            # -1 on the slot axis: a survivor UPSTREAM of the victim holds one
-            # slot MORE than the shared count (it processed the failed position
-            # before the chain reached the victim). Slice back to `n_slots`
-            # after the transpose so every survivor lines up on slots 0..N-1 —
-            # KV is append-only, so slot i's bytes are identical either way.
-            arr = np.frombuffer(buf, dtype=np_dtype).reshape(
-                n_l, 2, n_heads, -1, head_dim
-            )
-            slot_major = np.ascontiguousarray(
-                np.transpose(arr, (3, 0, 1, 2, 4))[:n_slots]
-            )
-            surv_rows.append(slot_major.reshape(n_slots, -1).view(np.uint8))
-
-        dead_slots = np.empty((n_slots, dead_slot_bytes), dtype=np.uint8)
-        for slot in range(n_slots):
-            parity = self.parity_cache.get_parity(request_id, slot)
-            if parity is None:  # guarded by the completeness gate; defensive
-                raise RuntimeError(
-                    f"request={request_id} parity missing for slot {slot}"
-                )
-            acc = np.frombuffer(parity, dtype=np.uint8).copy()
-            for rows in surv_rows:
-                col = rows[slot]
-                acc[: col.size] ^= col
-            dead_slots[slot] = acc[:dead_slot_bytes]
-
-        return self._slot_major_to_layer_major(
-            dead_slots, n_dead_layers, n_heads, head_dim, np_dtype
-        )
-
     def _gf_reconstruct_kv(
         self,
         request_id: RequestId,
         dead_keys: list[tuple[int, int]],   # exactly 2, ordered by rank x<y
-        surv: list[tuple[Stage, bytes, int]],  # (stage, layer-major bytes, rank)
+        p_acc: np.ndarray,  # XOR of survivor columns, (rows, pad) uint8
+        q_acc: np.ndarray,  # XOR of g^rank · survivor columns, same shape
         n_slots: int,
         *,
         n_heads: int,
@@ -1532,29 +1540,20 @@ class RequestGateway:
     ) -> dict[tuple[int, int], bytes]:
         """Reconstruct TWO dead non-head stages' LAYER-major KV via GF(2^8) P+Q.
 
-        Per slot: Pxy = P ⊕ (XOR of survivor columns); Qxy = Q ⊕ (Σ g^rank·col);
-        solve_two_erasures(Pxy, Qxy, x, y) → the two dead columns concatenated in
-        rank order. Both dead stages share the same slot layout, but may differ in
-        bytes-per-slot (different layer counts), so slice each victim's own bytes
-        out of the solved column by its own geometry.
+        Per slot: Pxy = P ⊕ p_acc[slot]; Qxy = Q ⊕ q_acc[slot];
+        solve_two_erasures(Pxy, Qxy, x, y) → the two dead columns. The survivor
+        sums were folded in while streaming (:func:`_xor_fold`,
+        :func:`_gf_fold`). Both dead stages share the slot layout but may
+        differ in bytes-per-slot, so each victim's bytes are sliced out by its
+        own geometry.
         """
-        from radp.coordinator.gf256 import gf_mul_scalar, gf_pow, solve_two_erasures
+        from radp.coordinator.gf256 import solve_two_erasures
 
         (x_key, y_key) = dead_keys
         x = self._parity_coeff[x_key]
         y = self._parity_coeff[y_key]
         x_bytes = (x_key[1] - x_key[0] + 1) * 2 * n_heads * head_dim * itemsize
         y_bytes = (y_key[1] - y_key[0] + 1) * 2 * n_heads * head_dim * itemsize
-
-        # Survivor LAYER-major -> per-slot uint8 rows (same reshape/transpose as
-        # _xor_reconstruct_kv), plus each survivor's rank for the Q accumulation.
-        surv_rows: list[tuple[np.ndarray, int]] = []
-        for stage, buf, rank in surv:
-            n_l = int(stage.end_layer) - int(stage.start_layer) + 1
-            arr = np.frombuffer(buf, dtype=np_dtype).reshape(n_l, 2, n_heads, -1, head_dim)
-            slot_major = np.ascontiguousarray(
-                np.transpose(arr, (3, 0, 1, 2, 4))[:n_slots])
-            surv_rows.append((slot_major.reshape(n_slots, -1).view(np.uint8), rank))
 
         x_slots = np.empty((n_slots, x_bytes), dtype=np.uint8)
         y_slots = np.empty((n_slots, y_bytes), dtype=np.uint8)
@@ -1565,10 +1564,8 @@ class RequestGateway:
                 raise RuntimeError(f"request={request_id} P/Q missing at slot {slot}")
             pxy = np.frombuffer(p, dtype=np.uint8).copy()
             qxy = np.frombuffer(q, dtype=np.uint8).copy()
-            for rows, rank in surv_rows:
-                col = rows[slot]
-                pxy[: col.size] ^= col
-                qxy[: col.size] ^= gf_mul_scalar(gf_pow(2, rank), col)
+            pxy ^= p_acc[slot, : pxy.size]
+            qxy ^= q_acc[slot, : qxy.size]
             dx, dy = solve_two_erasures(pxy, qxy, x, y)
             x_slots[slot] = dx[:x_bytes]
             y_slots[slot] = dy[:y_bytes]
@@ -1600,24 +1597,44 @@ class RequestGateway:
             return self._recover_surgical(request_id, head_stage, error, current_position)
 
         n_heads, head_dim, np_dtype, itemsize = self._kv_dims()
-        try:
-            surv_kv = []
-            for s in survivors:
-                buf, _ = self._fetch_stage_kv(request_id, s, current_position)
-                surv_kv.append((s, buf))
-        except Exception:  # noqa: BLE001
-            log.exception("request=%d RAID-6 survivor FetchKV failed; surgical", request_id)
-            return self._recover_surgical(request_id, head_stage, error, current_position)
+        # Streaming, as in the single path: fold each survivor into the P- and
+        # Q-side accumulators as soon as it arrives, then drop its buffer.
+        from radp.coordinator.gf256 import gf_pow
 
-        # slot geometry — identical rule to the single path (min shared prefix)
-        slot_counts = []
-        for s, buf in surv_kv:
+        head_bytes = head_dim * itemsize
+        pad_bytes = max(
+            (int(st.end_layer) - int(st.start_layer) + 1)
+            for st in self.placement if int(st.start_layer) > 1
+        ) * 2 * n_heads * head_bytes
+        p_acc: np.ndarray | None = None
+        q_acc: np.ndarray | None = None
+        cap = 0
+        slot_counts: list[int] = []
+        for s in survivors:
+            try:
+                buf, _ = self._fetch_stage_kv(request_id, s, current_position)
+            except Exception:  # noqa: BLE001
+                log.exception("request=%d RAID-6 survivor FetchKV failed; surgical",
+                              request_id)
+                return self._recover_surgical(request_id, head_stage, error, current_position)
             n_l = int(s.end_layer) - int(s.start_layer) + 1
-            bps = n_l * 2 * n_heads * head_dim * itemsize
+            bps = n_l * 2 * n_heads * head_bytes
             if bps == 0 or len(buf) % bps != 0:
                 log.warning("request=%d RAID-6 survivor geometry bad; surgical", request_id)
                 return self._recover_surgical(request_id, head_stage, error, current_position)
-            slot_counts.append(len(buf) // bps)
+            count = len(buf) // bps
+            slot_counts.append(count)
+            if p_acc is None:
+                cap = count
+                p_acc = np.zeros((cap, pad_bytes), dtype=np.uint8)
+                q_acc = np.zeros((cap, pad_bytes), dtype=np.uint8)
+            cap = min(cap, count)
+            if cap:
+                rank = self._parity_coeff[(int(s.start_layer), int(s.end_layer))]
+                _xor_fold(p_acc, buf, n_l, cap, n_heads, head_bytes)
+                _gf_fold(q_acc, buf, n_l, cap, n_heads, head_bytes, gf_pow(2, rank))
+            del buf
+
         if max(slot_counts) - min(slot_counts) > 1:
             log.warning("request=%d RAID-6 survivor slot spread >1; surgical", request_id)
             return self._recover_surgical(request_id, head_stage, error, current_position)
@@ -1647,14 +1664,12 @@ class RequestGateway:
                 client.promote_backup(for_device_id=s.device)
         self._rewire_chain()
 
-        surv_ranked = [
-            (s, buf, self._parity_coeff[(int(s.start_layer), int(s.end_layer))])
-            for s, buf in surv_kv
-        ]
+        assert p_acc is not None and q_acc is not None
         recon = self._gf_reconstruct_kv(
-            request_id, dead_keys, surv_ranked, n_slots,
+            request_id, dead_keys, p_acc, q_acc, n_slots,
             n_heads=n_heads, head_dim=head_dim, np_dtype=np_dtype, itemsize=itemsize,
         )
+        del p_acc, q_acc
         for dkey in dead_keys:
             backup_stage = next(
                 (s for s in self.current_plan()

@@ -648,3 +648,66 @@ def test_parity_recovery_last_stage_victim_falls_back(monkeypatch, caplog):
     )
     assert len(recovered) == n
     assert recovered == reference, f"recovered={recovered}\nreference={reference}"
+
+
+def test_xor_fold_matches_buffered_reconstruction():
+    """Streaming fold == the old buffered transpose+XOR, including an upstream
+    survivor that holds one extra slot and stages of different widths."""
+    import numpy as np
+    from radp.coordinator.gateway import _xor_fold
+
+    rng = np.random.default_rng(7)
+    n_heads, head_bytes = 2, 8          # tiny geometry, fp16 head_dim=4
+    layers = [3, 2, 4]                  # survivor stage widths (layers)
+    counts = [6, 5, 5]                  # first survivor is upstream: +1 slot
+    n_slots = min(counts)
+    pad = max(layers) * 2 * n_heads * head_bytes
+    bufs = [rng.integers(0, 256, size=l * 2 * n_heads * c * head_bytes,
+                         dtype=np.uint8).tobytes()
+            for l, c in zip(layers, counts)]
+
+    want = np.zeros((n_slots, pad), dtype=np.uint8)
+    for l, c, b in zip(layers, counts, bufs):
+        arr = np.frombuffer(b, dtype=np.uint8).reshape(l, 2, n_heads, c, head_bytes)
+        rows = np.ascontiguousarray(np.transpose(arr, (3, 0, 1, 2, 4))[:n_slots])
+        rows = rows.reshape(n_slots, -1)
+        want[:, : rows.shape[1]] ^= rows
+
+    acc = np.zeros((counts[0], pad), dtype=np.uint8)
+    cap = counts[0]
+    for l, c, b in zip(layers, counts, bufs):
+        cap = min(cap, c)
+        _xor_fold(acc, b, l, cap, n_heads, head_bytes)
+    assert np.array_equal(acc[:n_slots], want)
+
+
+def test_gf_fold_matches_per_slot_q_accumulation():
+    """Streaming Q fold == the old per-slot g^rank·column XOR, with an upstream
+    survivor holding one extra slot, mixed widths, and a chunk boundary."""
+    import numpy as np
+    from radp.coordinator.gateway import _gf_fold
+    from radp.coordinator.gf256 import gf_mul_scalar, gf_pow
+
+    rng = np.random.default_rng(11)
+    n_heads, head_bytes = 2, 8
+    layers, counts, ranks = [3, 2, 4], [70, 69, 69], [1, 3, 4]
+    n_slots = min(counts)
+    pad = max(layers) * 2 * n_heads * head_bytes
+    bufs = [rng.integers(0, 256, size=l * 2 * n_heads * c * head_bytes,
+                         dtype=np.uint8).tobytes()
+            for l, c in zip(layers, counts)]
+
+    want = np.zeros((n_slots, pad), dtype=np.uint8)
+    for l, c, b, r in zip(layers, counts, bufs, ranks):
+        arr = np.frombuffer(b, dtype=np.uint8).reshape(l, 2, n_heads, c, head_bytes)
+        rows = np.ascontiguousarray(np.transpose(arr, (3, 0, 1, 2, 4))[:n_slots])
+        rows = rows.reshape(n_slots, -1)
+        for slot in range(n_slots):
+            want[slot, : rows.shape[1]] ^= gf_mul_scalar(gf_pow(2, r), rows[slot])
+
+    acc = np.zeros((counts[0], pad), dtype=np.uint8)
+    cap = counts[0]
+    for l, c, b, r in zip(layers, counts, bufs, ranks):
+        cap = min(cap, c)
+        _gf_fold(acc, b, l, cap, n_heads, head_bytes, gf_pow(2, r), chunk=16)
+    assert np.array_equal(acc[:n_slots], want)
