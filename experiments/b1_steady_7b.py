@@ -1,15 +1,23 @@
-"""B1 protection-cost N=3 at 7B — steady-state throughput of off / single /
-double parity / replication, order-rotated across 3 rounds (the 0830 350M
-protocol, scripted so the 7B run survives unattended).
+"""B1 protection cost at 7B — steady-state throughput of protection off /
+single parity / double parity / replication, over N rounds.
 
 Per cell: worker KV-ship drop-in + coordinator mode/k drop-ins, coordinator
-restart (~10 min at 7B), one discarded primer request, then N requests whose
-per-step latencies land in the cell JSON. Aggregate mean/sample-std per mode
-across rounds goes to ``b1_steady_7b_n3.json`` alongside per-round deltas vs
-the same round's protection-off cell.
+restart, one discarded primer request, then ``--requests`` requests whose
+per-step latencies land in the row. Each round visits the four cells in its
+own order (``--shuffle-seed``; otherwise the three fixed orders of the 0830
+protocol are cycled). The statistic is the per-round PAIRED change vs the
+same round's protection-off cell, reported with a t-based 95% CI
+(R2-5 / R3-6).
+
+Unattended use (2026-12-02): ``--checkpoint`` appends every finished cell as
+one JSON line and a rerun skips (round, mode) pairs already recorded; a cell
+that fails gets one retry, then an error row, and the run moves on. Rows
+carry ``code_version``. ``--out-dir`` keeps a campaign's files apart.
 
 Run from the repo root:
-    nohup .venv/bin/python experiments/b1_steady_7b.py < /dev/null >> LOG 2>&1 &
+    nohup .venv/bin/python -m experiments.b1_steady_7b --rounds 20 \
+        --shuffle-seed 1401 --out-dir tmc1204 \
+        --checkpoint experiments/results/tmc1204/F_steady.jsonl < /dev/null >> LOG 2>&1 &
 """
 
 from __future__ import annotations
@@ -17,6 +25,9 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
+import os
+import random
 import statistics
 import time
 from typing import Any
@@ -29,6 +40,8 @@ from experiments.b1_ft_fleet import (
     _DEFAULT_COORD_HOST,
     _DEFAULT_COORD_SSH,
     _DEFAULT_SSH_KEY,
+    _code_version,
+    disarm_all_faults,
     fetch_placement,
     restart_coordinator_and_wait,
     set_parity_k,
@@ -75,6 +88,81 @@ def run_cell(coord: str, prompt: str, requests: int, max_tokens: int) -> dict[st
     }
 
 
+def _t975(df: int) -> float:
+    """Two-sided 95% Student-t quantile (no scipy on the coordinator)."""
+    table = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+             8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+             14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+             20: 2.086, 25: 2.060, 30: 2.042}
+    if df <= 0:
+        return float("nan")
+    if df in table:
+        return table[df]
+    for k in sorted(table):
+        if k > df:
+            return table[k]  # conservative: next larger tabulated df
+    return 1.96
+
+
+def round_order(rnd: int, shuffle_seed: int | None) -> list[str]:
+    if shuffle_seed is None:
+        return list(ROUND_ORDERS[(rnd - 1) % len(ROUND_ORDERS)])
+    order = list(CELLS)
+    random.Random(shuffle_seed * 1000 + rnd).shuffle(order)
+    return order
+
+
+def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Paired per-round statistics over the rounds where every cell is valid
+    and all cells decoded the same text."""
+    by_round: dict[int, dict[str, dict[str, Any]]] = {}
+    for r in rows:
+        by_round.setdefault(int(r["round"]), {})[r["mode"]] = r
+    complete = []
+    for rnd, cells in sorted(by_round.items()):
+        if set(cells) != set(CELLS) or not all(c.get("valid") for c in cells.values()):
+            continue
+        texts = {c["cell"]["per_request"][0]["decoded_text"] for c in cells.values()}
+        if len(texts) != 1:
+            continue
+        complete.append((rnd, cells))
+    out: dict[str, Any] = {"rounds_used": [rnd for rnd, _ in complete],
+                           "rounds_total": len(by_round), "modes": {}}
+    for mode in CELLS:
+        tput = [c[mode]["cell"]["throughput_tokens_per_sec"] for _, c in complete]
+        p50 = [c[mode]["cell"]["tbt_seconds"]["p50"] * 1e3 for _, c in complete]
+        d_tput = [(c[mode]["cell"]["throughput_tokens_per_sec"]
+                   / c["protection_off"]["cell"]["throughput_tokens_per_sec"] - 1) * 100
+                  for _, c in complete]
+        d_p50 = [(c[mode]["cell"]["tbt_seconds"]["p50"]
+                  / c["protection_off"]["cell"]["tbt_seconds"]["p50"] - 1) * 100
+                 for _, c in complete]
+        n = len(d_tput)
+
+        def mean_ci(xs: list[float]) -> tuple[float, float, float]:
+            if not xs:
+                return float("nan"), float("nan"), float("nan")
+            m = statistics.mean(xs)
+            sd = statistics.stdev(xs) if len(xs) > 1 else float("nan")
+            hw = _t975(len(xs) - 1) * sd / math.sqrt(len(xs)) if len(xs) > 1 else float("nan")
+            return m, sd, hw
+
+        tm, ts, _ = mean_ci(tput)
+        pm, ps, _ = mean_ci(p50)
+        dm, ds, dh = mean_ci(d_tput)
+        qm, qs, qh = mean_ci(d_p50)
+        out["modes"][mode] = {
+            "n_rounds": n,
+            "throughput_mean": tm, "throughput_std": ts,
+            "tbt_p50_ms_mean": pm, "tbt_p50_ms_std": ps,
+            "delta_tput_vs_off_pct_mean": dm, "delta_tput_vs_off_pct_std": ds,
+            "delta_tput_vs_off_pct_ci95": dh,
+            "delta_tbt_p50_vs_off_pct_mean": qm, "delta_tbt_p50_vs_off_pct_std": qs,
+            "delta_tbt_p50_vs_off_pct_ci95": qh,
+        }
+    return out
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--coord", default=_DEFAULT_COORD)
@@ -85,70 +173,97 @@ def main() -> None:
     p.add_argument("--max-tokens", type=int, default=20)
     p.add_argument("--prompt", default="The quick brown fox")
     p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--shuffle-seed", type=int, default=None,
+                   help="per-round random cell order (default: the 3 fixed 0830 orders)")
+    p.add_argument("--checkpoint", default=None,
+                   help="JSONL: append each cell, skip finished (round, mode) on rerun")
+    p.add_argument("--out-dir", default="",
+                   help="subdirectory of experiments/results for this run's files")
     args = p.parse_args()
     configure_logging()
     date = f"{_dt.date.today():%Y%m%d}"
+    out_dir = RESULTS_DIR / args.out_dir if args.out_dir else RESULTS_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    code_version = _code_version()
+    log.info("code version %s", code_version)
 
-    rounds: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    done: set[tuple[int, str]] = set()
+    if args.checkpoint and os.path.exists(args.checkpoint):
+        with open(args.checkpoint) as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    if r.get("valid"):
+                        rows.append(r)
+                        done.add((int(r["round"]), r["mode"]))
+        log.info("checkpoint %s: %d valid cell(s) done, resuming", args.checkpoint, len(done))
+
+    def save(row: dict[str, Any]) -> None:
+        if row.get("valid"):
+            rows.append(row)
+        if args.checkpoint:
+            with open(args.checkpoint, "a") as f:
+                f.write(json.dumps(row) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+    disarm_all_faults()
     current_ship: bool | None = None
     for rnd in range(1, args.rounds + 1):
-        order = ROUND_ORDERS[(rnd - 1) % len(ROUND_ORDERS)]
-        row: dict[str, Any] = {"round": rnd, "order": order, "cells": {}}
+        order = round_order(rnd, args.shuffle_seed)
         for mode in order:
+            if (rnd, mode) in done:
+                continue
             ship, rec_mode, k = CELLS[mode]
-            if ship != current_ship:
-                set_worker_parity(ship)
-                current_ship = ship
-            set_recovery_mode(args.coord_host, rec_mode)
-            set_parity_k(args.coord_host, k)
-            restart_coordinator_and_wait(args.coord_host, args.coord_ssh, args.ssh_key)
-            # _coord_web wants the coordinator's address, not the ansible alias
-            placement = fetch_placement(args.coord)
-            t0 = time.time()
-            cell = run_cell(args.coord, args.prompt, args.requests, args.max_tokens)
-            cell["placement"] = placement
-            cell["wall_seconds"] = time.time() - t0
-            row["cells"][mode] = cell
-            out = RESULTS_DIR / f"b1_steady_7b_r{rnd}_{mode}_{date}.json"
-            out.write_text(json.dumps(cell, indent=2))
-            log.info("[r%d %-14s] tput=%.3f tok/s  tbt p50=%.1f ms  identical=%s",
-                     rnd, mode, cell["throughput_tokens_per_sec"],
-                     cell["tbt_seconds"]["p50"] * 1e3, cell["decoded_texts_identical"])
-        rounds.append(row)
+            for attempt in (1, 2):
+                try:
+                    if ship != current_ship:
+                        set_worker_parity(ship)
+                        current_ship = ship
+                    set_recovery_mode(args.coord_host, rec_mode)
+                    set_parity_k(args.coord_host, k)
+                    restart_coordinator_and_wait(args.coord_host, args.coord_ssh, args.ssh_key)
+                    placement = fetch_placement(args.coord)
+                    t0 = time.time()
+                    cell = run_cell(args.coord, args.prompt, args.requests, args.max_tokens)
+                    cell["placement"] = placement
+                    cell["wall_seconds"] = time.time() - t0
+                    save({"round": rnd, "mode": mode, "order": order, "cell": cell,
+                          "valid": bool(cell["decoded_texts_identical"]),
+                          "code_version": code_version})
+                    log.info("[r%d %-14s] tput=%.3f tok/s  tbt p50=%.1f ms  identical=%s",
+                             rnd, mode, cell["throughput_tokens_per_sec"],
+                             cell["tbt_seconds"]["p50"] * 1e3, cell["decoded_texts_identical"])
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[r%d %-14s] attempt %d/2 failed: %r", rnd, mode, attempt, exc)
+                    current_ship = None  # re-assert the drop-in on the retry
+                    if attempt == 2:
+                        save({"round": rnd, "mode": mode, "order": order, "valid": False,
+                              "error": repr(exc), "code_version": code_version})
+                    else:
+                        time.sleep(120)
 
-    aggregate: dict[str, Any] = {}
-    for mode in CELLS:
-        tputs = [r["cells"][mode]["throughput_tokens_per_sec"] for r in rounds]
-        p50s = [r["cells"][mode]["tbt_seconds"]["p50"] * 1e3 for r in rounds]
-        d_tput = [(r["cells"][mode]["throughput_tokens_per_sec"]
-                   / r["cells"]["protection_off"]["throughput_tokens_per_sec"] - 1) * 100
-                  for r in rounds]
-        aggregate[mode] = {
-            "throughput_mean": statistics.mean(tputs),
-            "throughput_std": statistics.stdev(tputs) if len(tputs) > 1 else 0.0,
-            "tbt_p50_ms_mean": statistics.mean(p50s),
-            "tbt_p50_ms_std": statistics.stdev(p50s) if len(p50s) > 1 else 0.0,
-            "delta_tput_vs_off_pct_mean": statistics.mean(d_tput),
-            "delta_tput_vs_off_pct_std": statistics.stdev(d_tput) if len(d_tput) > 1 else 0.0,
-        }
-        log.info("[agg] %-14s tput=%.3f±%.3f tok/s  Δ=%+.2f±%.2f%%  tbt p50=%.1f±%.1f ms",
-                 mode, aggregate[mode]["throughput_mean"], aggregate[mode]["throughput_std"],
-                 aggregate[mode]["delta_tput_vs_off_pct_mean"],
-                 aggregate[mode]["delta_tput_vs_off_pct_std"],
-                 aggregate[mode]["tbt_p50_ms_mean"], aggregate[mode]["tbt_p50_ms_std"])
-
-    out = RESULTS_DIR / "b1_steady_7b_n3.json"
+    agg = aggregate(rows)
+    for mode, a_ in agg["modes"].items():
+        log.info("[agg n=%d] %-14s tput=%.3f±%.3f tok/s  Δtput=%+.2f%% ±%.2f (95%% CI)  "
+                 "Δtbt p50=%+.2f%% ±%.2f",
+                 a_["n_rounds"], mode, a_["throughput_mean"], a_["throughput_std"],
+                 a_["delta_tput_vs_off_pct_mean"], a_["delta_tput_vs_off_pct_ci95"],
+                 a_["delta_tbt_p50_vs_off_pct_mean"], a_["delta_tbt_p50_vs_off_pct_ci95"])
+    out = out_dir / "steady_summary.json"
     out.write_text(json.dumps({
-        "experiment": "b1_steady_7b_n3", "date": date,
+        "experiment": "b1_steady_7b", "date": date, "code_version": code_version,
         "config": {"coord": args.coord, "requests": args.requests,
-                   "max_tokens": args.max_tokens, "prompt": args.prompt},
-        "rounds": rounds, "aggregate": aggregate,
+                   "max_tokens": args.max_tokens, "prompt": args.prompt,
+                   "rounds": args.rounds, "shuffle_seed": args.shuffle_seed},
+        "aggregate": agg,
     }, indent=2))
     log.info("wrote %s", out)
 
     # Restore the fleet's standing config (the 0830 protocol's restore step).
     set_worker_parity(False)
-    current_ship = False
     set_recovery_mode(args.coord_host, "surgical")
     set_parity_k(args.coord_host, 1)
     restart_coordinator_and_wait(args.coord_host, args.coord_ssh, args.ssh_key)
