@@ -530,6 +530,23 @@ def stabilize_dead_set(
                  sorted(dead), sorted(want))
 
 
+SOLVE_STATS_PATH = Path("/tmp/radp_scheduler_stats.json")
+
+
+def read_solve_stats(since_ns: int, path: Path = SOLVE_STATS_PATH) -> dict | None:
+    """Phase timings of the coordinator's latest profile+solve (the sidecar
+    ``_write_scheduler_stats_sidecar`` writes), or None when the file is
+    missing or older than ``since_ns``. The driver runs on the coordinator
+    host, so this is a local read."""
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if int(d.get("timestamp_ns", 0)) < since_ns:
+        return None
+    return {"phase_ms": d.get("phase_ms"), "placement": d.get("placement")}
+
+
 def _reconfigured_over_survivors(placement: list, victim_device: str) -> bool:
     """Measurement gate: the post-reconfigure placement must NOT contain the
     victim — proof the reactive re-solve genuinely happened over survivors."""
@@ -793,7 +810,10 @@ def run_reactive_replacement_trial(
         # Clear first so ONLY the victim is excluded (the crash can flap an
         # unrelated worker's heartbeat) → survivors = all − {victim}.
         stabilize_dead_set(coord, victim_device)
+        t_reconf_ns = time.time_ns()
         resp = reconfigure_over_survivors(coord)
+        reconf_wall = (time.time_ns() - t_reconf_ns) / 1e9
+        solve_stats = read_solve_stats(t_reconf_ns)
         # Replay-time guard: the re-solve+redeploy took minutes — clear any
         # device the stale-heartbeat flap re-added since (the victim is off
         # the new plan, so an empty dead set is the correct routing state).
@@ -827,8 +847,11 @@ def run_reactive_replacement_trial(
             "survivors": resp.get("survivors"),
             "excluded": resp.get("excluded"),
             "placement": resp.get("placement"),
+            "reconfigure_wall_seconds": reconf_wall,
+            "solve_stats": solve_stats,
         }
         valid = fired and failed["error"] is not None and seq_match and reconfigured
+        row["valid"] = bool(valid)
         log.info(
             "%-11s P=%-2d  TTR=%.3fs  fired=%s seq_match=%s reconfigured=%s  %s",
             "reactive", position, ttr, fired, seq_match, reconfigured,
@@ -854,6 +877,7 @@ def run_reactive_replacement_trial(
             "excluded": None,
             "placement": None,
             "error": str(e),
+            "valid": False,
         }
         replay_n = len(replay["texts"]) if "replay" in locals() else -1
         log.warning(
