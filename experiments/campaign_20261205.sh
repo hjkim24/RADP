@@ -38,12 +38,20 @@ preflight() {
   if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
     note "PREFLIGHT FAIL uncommitted changes in the checkout"; ok=0
   fi
+  # Clocks are checked on the live sysfs values, not the jetson-clocks unit:
+  # the unit stays "active (exited)" after something unpins the clocks, and a
+  # low nvpmodel mode (15W) pins them below the hardware max.
   for h in on-1 on-2 on-5 on-6 ao-1 ao-2; do
     local s
     s=$($ANS "$h" -i $INV -m shell \
-          -a 'echo "$(systemctl is-active radp-worker) $(systemctl is-active jetson-clocks)"' \
+          -a 'c=/sys/devices/system/cpu/cpu0/cpufreq; g=$(ls -d /sys/class/devfreq/*gpu* | head -1);
+              gtop=$(tr " " "\n" < $g/available_frequencies | sort -n | tail -1);
+              p=pinned;
+              [ "$(cat $c/scaling_min_freq)" = "$(cat $c/cpuinfo_max_freq)" ] || p="cpu_unpinned($(cat $c/scaling_min_freq)/$(cat $c/cpuinfo_max_freq))";
+              [ "$(cat $g/min_freq)" = "$gtop" ] && [ "$(cat $g/max_freq)" = "$gtop" ] || p="$p gpu_unpinned($(cat $g/min_freq)/$(cat $g/max_freq)/$gtop)";
+              echo "$(systemctl is-active radp-worker) $p"' \
           2>/dev/null | tail -1)
-    if [[ "$s" != "active active" ]]; then
+    if [[ "$s" != "active pinned" ]]; then
       note "PREFLIGHT FAIL $h: worker/clocks = '$s'"; ok=0
     fi
   done
