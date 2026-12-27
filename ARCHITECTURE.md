@@ -1,8 +1,8 @@
 # RADP — 아키텍처 가이드
 
-PETALS 기반 이기종 엣지 클러스터(Jetson Nano 등)에서 분산 LLM 추론을 수행하는 시스템. 핵심 기여는 **레이어 배치(Ψ)와 장애 복구(R)를 단일 DP 안에서 동시에 최적화하는 Recovery-Aware DP** ([plan.md](plan.md)).
+이종 Jetson 엣지 fleet에서 LLM을 파이프라인으로 나눠 추론하고, 추론 도중 장치가 죽으면 KV cache를 복원해 이어 가는 시스템. 레이어 배치(Ψ)와 backup 지정(R)을 함께 푸는 스케줄러와, stage들의 KV를 묶은 패리티로 복구하는 KV-CARE가 두 축이다.
 
-이 문서는 **현재 코드베이스의 구조와 데이터 흐름**을 정리합니다. 구현 히스토리/Phase 로그는 [PHASES.md](PHASES.md) 참조.
+이 문서는 **코드 구조와 데이터 흐름**만 다룬다(2026-12-27에 코드와 대조). 구현 기록은 [PHASES.md](PHASES.md), 측정값의 위치는 [AGENTS.md](AGENTS.md)를 본다. 그림은 `docs/architecture/radp-runtime.html`(2026-09-16).
 
 ---
 
@@ -24,6 +24,12 @@ RADP/
 │   ├── coordinator/              # 마스터 노드(=클러스터 오케스트레이터)
 │   │   ├── scheduler.py          # Recovery-Aware DP + alternating optimization
 │   │   ├── recovery_table.py     # R 결정 휴리스틱 (download + recompute 비용)
+│   │   ├── profile_orchestrator.py  # auto 모드: 워커 프로파일 수집
+│   │   ├── placement_cache.py    # auto 모드 배치 결과 캐시
+│   │   ├── parity_cache.py       # KV-CARE 패리티 (P, k=2면 Q도)
+│   │   ├── gf256.py              # k=2용 GF(2^8) 연산
+│   │   ├── replica_cache.py      # Modified DejaVu용 전체 KV 복제
+│   │   ├── web_api.py            # 읽기 전용 대시보드
 │   │   ├── recovery_plan.py      # build_execution_plan: 죽은 노드를 R(j)로 대체
 │   │   ├── memory_check.py       # plan.md §3.3 (1) 메모리 제약 (self + 백업)
 │   │   ├── failure_detector.py   # heartbeat 추적 + 타임아웃 콜백
@@ -34,27 +40,27 @@ RADP/
 │   │
 │   ├── worker/                   # 엣지 노드(=Jetson)
 │   │   ├── stage_runner.py       # 자기 stage(blocks) 보유 + per-(request, stage) DynamicCache
+│   │   ├── peer_measurer.py      # 워커 간 대역폭·지연 측정
 │   │   ├── heartbeat_sender.py   # 주기적 코디네이터로 free-memory 보고
 │   │   └── server.py             # gRPC WorkerService 서버
 │   │
 │   ├── profiler/                 # 오프라인 측정
 │   │   ├── layer_profiler.py     # forward-hook 기반 per-layer 컴퓨트/메모리 측정
-│   │   └── network_profiler.py   # 노드 간 대역폭/지연 (현재 JSON I/O만, 라이브 측정은 Phase 2.5+)
+│   │   └── network_profiler.py   # 네트워크 프로파일 JSON I/O (라이브 측정은 worker/peer_measurer.py)
 │   │
 │   └── cli/                      # 엔트리포인트
 │       ├── coordinator.py        # `radp-coordinator --config ...`
 │       ├── worker.py             # `radp-worker --device-id ... --bind ... --coord ...`
 │       └── profile.py            # `radp-profile --model-id ...`
 │
-├── experiments/                  # 벤치마크 + 분석
-│   ├── _harness.py               # 공통 헬퍼: in-process 클러스터, 합성 spec, baseline placement
-│   ├── run_normal.py             # live 정상 운영: TTFT/TBT/throughput
-│   ├── run_failure.py            # live 장애 복구: cache-replay vs re-prefill
-│   ├── run_concurrent.py         # live 동시 요청 throughput sweep
-│   ├── run_algorithm.py          # 알고리즘 sweep: 메모리 민감도/이기종/runtime/alternating
-│   ├── analyze.py                # 모든 결과 JSON → Markdown REPORT.md
-│   ├── configs/                  # YAML 시나리오 설정
-│   └── results/                  # JSON 출력 + REPORT.md (gitignored)
+├── experiments/                  # 측정 드라이버 + 분석
+│   ├── b1_ft_fleet.py            # fleet 복구 지연 (주 드라이버)
+│   ├── b1_steady_7b.py           # fleet 보호 비용
+│   ├── campaign_*.sh             # ax-1에서 도는 무인 캠페인
+│   ├── d29_*.py, placement_*.py  # 배치 가능성·최적성 오프라인 분석
+│   ├── _harness.py               # in-process 클러스터, baseline placement
+│   ├── run_*.py                  # 초기 측정 (일부는 현재 드라이버가 import)
+│   └── results/                  # 결과 (gitignored). 안내는 RESULTS_MANIFEST.md
 │
 ├── tests/                        # pytest 단위 + 통합 테스트
 │   ├── conftest.py               # 공통 fixture: homogeneous/heterogeneous spec
@@ -66,7 +72,7 @@ RADP/
 │   ├── git-hooks/commit-msg      # Conventional Commits 검증 훅
 │   └── claude_hooks/             # Claude Code PostToolUse 훅 (auto-push)
 │
-├── plan.md                       # 원본 연구 계획
+├── plan.md                       # 5월 연구 계획 (과거 기록)
 ├── PHASES.md                     # 구현 히스토리 (Phase별)
 ├── ARCHITECTURE.md               # 이 파일
 └── README.md                     # 빠른 시작
@@ -87,7 +93,7 @@ RADP/
 | [model_utils.py](radp/common/model_utils.py) | `ModelHandle`, `load_model`, `load_stage_blocks`, `WeightsLocation`, `_WeightReader` | HF 모델 다운로드/로드, **per-stage 가중치 슬라이싱** (워커가 자기 layer만 로드), single + sharded safetensors/bin 모두 처리 |
 | [tensor_io.py](radp/common/tensor_io.py) | `encode(dict[str,Tensor]) -> bytes`, `decode(bytes) -> dict[str,Tensor]` | activation을 gRPC 페이로드로 직렬화 (torch.save over BytesIO) |
 | [protocol.py](radp/common/protocol.py) | `WorkerClient`, `CoordinatorClient` | gRPC sync 클라이언트. context manager로 채널 자동 관리. (gateway는 별도로 persistent channel pool 운영) |
-| [proto/radp.proto](radp/common/proto/radp.proto) | `WorkerService` (LoadStage/RunStage/LoadBackup/PromoteBackup/EvictRequest), `CoordinatorService` (Heartbeat/Generate) | gRPC 인터페이스. `scripts/gen_proto.sh`로 stub 재생성 |
+| [proto/radp.proto](radp/common/proto/radp.proto) | `WorkerService` (stage: LoadStage/RunStage/LoadBackup/PromoteBackup/EvictRequest/SetNextHop/LoadHead, KV 복원: FetchKV/LoadKV, 측정: Ping/MeasurePeer/ProfileLayers), `CoordinatorService` (Heartbeat/Generate/ResultReady, 상시 전송: MirrorActivation/MirrorKV) | gRPC 인터페이스. `scripts/gen_proto.sh`로 stub 재생성 |
 | [logging_utils.py](radp/common/logging_utils.py) | `configure_logging()`, `get_logger(name)` | stderr 통일 포맷 |
 
 ### 2.2 `coordinator/` — 클러스터 마스터
@@ -102,13 +108,17 @@ RADP/
 | [memory_check.py](radp/coordinator/memory_check.py) | `memory_check(node, [start,end], R, placement, layers)` | plan.md §3.3 (1): self + Σ(R⁻¹(node) 백업) ≤ Mem(node) |
 | [failure_detector.py](radp/coordinator/failure_detector.py) | `FailureDetector.record(hb)`, `tick()`, `mark_failed(id)`, `start()/stop()` | heartbeat 데드라인 추적 + 백그라운드 ticker + 콜백 호출 |
 | [activation_cache.py](radp/coordinator/activation_cache.py) | `ActivationCache.append/get_history/evict_request` | per-(request, stage) **활성화 히스토리** 저장. 장애 시 backup 워커에 replay → KV 캐시 복원 (Phase 2.7) |
+| [parity_cache.py](radp/coordinator/parity_cache.py), [gf256.py](radp/coordinator/gf256.py) | `ParityCache` | KV-CARE. 위치마다 모든 stage의 KV 열을 XOR한 P(k=2면 Q도) 저장 |
+| [replica_cache.py](radp/coordinator/replica_cache.py) | `ReplicaCache` | Modified DejaVu. stage별 KV 열을 그대로 저장 |
+| [profile_orchestrator.py](radp/coordinator/profile_orchestrator.py), [placement_cache.py](radp/coordinator/placement_cache.py) | `ProfileOrchestrator` | auto 모드의 프로파일 수집과 배치 캐시 (`RADP_PLACEMENT_CACHE`가 비어 있으면 끔) |
+| [web_api.py](radp/coordinator/web_api.py) | — | 읽기 전용 대시보드 (`RADP_WEB_PORT`) |
 | [sampling.py](radp/coordinator/sampling.py) | `sample_next_token(logits, temperature, top_k, top_p, generator)` | 단일 토큰 샘플링 (greedy 또는 nucleus 등) |
 | [gateway.py](radp/coordinator/gateway.py) | `RequestGateway.generate(prompt, ...)`, `mark_dead`, `close()` | **추론 파이프라인 driver** — 이 시스템의 심장. 자세한 흐름은 §3.2 참조 |
 | [server.py](radp/coordinator/server.py) | `CoordinatorConfig.from_yaml`, `CoordinatorServer.deploy()/start()` | YAML 파싱 + 워커에 LoadStage/LoadBackup push + gRPC 서비스 시작 + FailureDetector 와이어업 |
 
 ### 2.3 `worker/` — 엣지 노드 (Jetson)
 
-**역할**: 자기에게 할당된 layer slice 실행. 메모리 빠듯하다 가정 (4GB Jetson Nano).
+**역할**: 자기에게 할당된 layer slice 실행. 메모리가 빠듯하다고 가정 (가장 작은 보드가 Orin Nano 8GB, CPU·GPU 공유).
 
 | 파일 | 핵심 export | 책임 |
 |---|---|---|
@@ -121,7 +131,7 @@ RADP/
 | 파일 | 책임 |
 |---|---|
 | [layer_profiler.py](radp/profiler/layer_profiler.py) | HF 모델 로드 후 PyTorch forward hook으로 per-layer 컴퓨트 시간/메모리 측정 → `list[LayerProfile]` JSON 저장 |
-| [network_profiler.py](radp/profiler/network_profiler.py) | 현재 JSON load/save + `uniform_network` 헬퍼만. 라이브 측정은 Phase 2+ |
+| [network_profiler.py](radp/profiler/network_profiler.py) | JSON load/save + `uniform_network` 헬퍼. 라이브 측정은 `worker/peer_measurer.py` |
 
 ### 2.5 `cli/` — 엔트리포인트 (pyproject.toml의 `[project.scripts]`로 노출)
 
@@ -133,7 +143,7 @@ RADP/
 
 ### 2.6 `experiments/` + `tests/`
 
-- **벤치마크**: `experiments/_harness.py`가 in-process 클러스터를 빌드 → 각 run_*.py가 시나리오 수행 → `results/<name>.json` 저장 → `analyze.py`가 합쳐 Markdown
+- **측정**: fleet 드라이버가 실제 gRPC로 요청을 보내고 결과를 `results/`에 저장. 어떤 파일을 쓰는지는 `results/RESULTS_MANIFEST.md`
 - **테스트**: 단위는 빠름 (`pytest`), 통합은 `@pytest.mark.slow` (HF 모델 다운로드 필요, `pytest -m slow`)
 
 ---
@@ -179,7 +189,7 @@ RADP/
 └──────────────────────────────────────────────────────────────┘
 ```
 
-**동시에 워커 측**: `WorkerServer.start()` → gRPC 시작 + `HeartbeatSender.start()` → 0.5s마다 코디네이터에 `(device_id, free_mem)` 보고.
+**동시에 워커 측**: `WorkerServer.start()` → gRPC 시작 + `HeartbeatSender.start()` → 기본 1초마다 코디네이터에 `(device_id, free_mem)` 보고.
 
 ### 3.2 정상 추론 (Phase 2.6 KV cache + Phase 2.9 sampling)
 
@@ -269,6 +279,18 @@ B) 동기 감지 경로 (활성 RPC 실패):
    - new_owner는 b의 가중치(LoadBackup 시점에 이미 메모리에 보유)와 history로 즉시 인계
    - 토큰 시퀀스는 baseline과 동일 (Phase 2.7 통합 테스트로 보장)
 ```
+
+위 흐름은 입력 재생(Petals 방식)만 보여 준다. 어떤 방식으로 KV를 되살릴지는 코디네이터 환경 변수 `RADP_RECOVERY_MODE`가 정한다.
+
+| `RADP_RECOVERY_MODE` | 논문 이름 | 복구 방법 | [gateway.py](radp/coordinator/gateway.py) |
+|---|---|---|---|
+| `full_replay` (기본값) | Recompute | 전체 파이프라인을 처음부터 재생 | `_recover_from_chain_failure` |
+| `surgical` | Petals | 실패한 stage만 저장된 입력으로 재생 | `_recover_surgical` |
+| `replicate` | Modified DejaVu | 저장해 둔 KV 열을 backup에 설치 | `_recover_replicate` |
+| `parity` | KV-CARE k=1 | 생존 stage의 KV + P로 복원 | `_recover_parity` |
+| `parity` + `RADP_PARITY_K=2` | KV-CARE k=2 | P+Q로 두 stage 복원 | `_recover_parity_double` |
+
+Reconfigure(`reactive_replacement`)는 gateway 모드가 아니라 `experiments/b1_ft_fleet.py`가 구동하는 비교 방식이다. head stage와 coordinator는 보호 범위 밖이다.
 
 ### 3.4 동시 요청 (Phase 2.8)
 
@@ -402,32 +424,24 @@ git config core.hooksPath scripts/git-hooks  # commit-msg 훅 활성화
 
 ### 테스트
 ```bash
-uv run pytest -q                          # 단위 (~2초, 60개)
+uv run pytest -q                          # 단위
 uv run pytest -m slow                     # 통합 (HF 모델 다운로드, ~2-3분)
 uv run ruff check radp tests experiments
-uv run mypy radp                          # strict, 33 source files
+uv run mypy radp                          # strict
 ```
 
-### 데모
-```bash
-bash experiments/demo_local.sh            # 1 coord + 2 worker, prompt → token
-bash experiments/demo_failure.sh          # 3 worker, mid-run kill, recovery
-```
-
-### 벤치마크
+### 벤치마크 (한 컴퓨터 안에서, 5월 측정 재현용)
 ```bash
 uv run python -m experiments.run_normal     --requests 5 --max-tokens 12
 uv run python -m experiments.run_failure    --max-tokens 10 --kill-after-tokens 4
 uv run python -m experiments.run_concurrent --concurrencies 1 2 4 8
 uv run python -m experiments.run_algorithm  # 알고리즘 sweep
-uv run python -m experiments.analyze --out experiments/results/REPORT.md
 ```
 
-### 새 phase 워크플로 (Claude 자동)
-1. 작업 → 검증 통과
-2. PHASES.md 새 섹션 + 카운트 갱신
-3. 사용자에게 "이상 없으면 commit+push할까요?" 확인
-4. OK 받으면 `git commit -m "feat(...): phase X - ..."` → commit-msg 훅이 형식 검증 → PostToolUse 훅이 자동 `git push`
+Fleet 측정은 `experiments/b1_ft_fleet.py`(복구 지연), `b1_steady_7b.py`(보호 비용), `campaign_*.sh`(무인 실행)를 쓴다.
+
+### 작업 규칙
+[AGENTS.md](AGENTS.md)의 상시 규칙을 따른다.
 
 ---
 
@@ -438,10 +452,10 @@ uv run python -m experiments.analyze --out experiments/results/REPORT.md
 | **모델 패밀리** | OPT, LLaMA, Mistral (+ 어댑터 추가로 GPT-2 등) |
 | **가중치 형식** | single safetensors, single bin, **sharded safetensors, sharded bin** |
 | **양자화** | float32 / float16 / bfloat16. (int4는 bitsandbytes 의존, CUDA 환경에서) |
-| **장치** | CPU (검증됨), CUDA (코드 준비됨), MPS (코드 준비됨) |
-| **장애 처리** | 단일 노드 장애 동기/비동기 감지 + cache-replay 복구 + re-prefill fallback |
+| **장치** | CPU, CUDA (Jetson fleet에서 검증), MPS (미검증) |
+| **장애 처리** | non-head stage 1개, `RADP_PARITY_K=2`면 2개까지 (§3.3) |
 | **동시 요청** | thread-safe (max 16 동시 RPC 워커당) |
 | **샘플링** | greedy + temperature + top-k + top-p + seed (재현성) + EOS-aware stopping |
-| **검증된 모델 (Mac CPU)** | OPT-125M, SmolLM-135M, SmolLM-1.7B |
+| **검증된 모델** | fleet: OPT-6.7B fp16(논문 메인), OPT-350M. Mac CPU: OPT-125M, SmolLM-135M, SmolLM-1.7B |
 
-[PHASES.md](PHASES.md)에 각 기능의 Phase별 도입 시점 + 의도된 한계 + 백로그 정리.
+[PHASES.md](PHASES.md)에 각 기능의 Phase별 도입 시점과 의도된 한계 정리.

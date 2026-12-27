@@ -1,3 +1,5 @@
+> **과거 기록 (2026-05).** 프로젝트를 시작할 때의 연구 계획이다. 장치(4GB Nano), 모델(int4), 복구 방식은 지금과 다르다. 현재 상태는 [AGENTS.md](AGENTS.md)에서 찾는다. 코드 주석의 `plan.md §` 참조 때문에 남겨 둔다.
+
 # Recovery-Aware DP for Distributed LLM Inference on Heterogeneous Edge Clusters
 
 ## 1. 프로젝트 개요

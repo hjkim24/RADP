@@ -62,6 +62,8 @@ ppt/*
 # 여기 남고, 나중에 페이퍼 근거를 되짚을 때 덱보다 이쪽이 검색된다.
 # (덱 .pptx 자체는 대용량이라 계속 제외)
 !ppt/prompt_*.md
+# Tracked by the private repo instead (./sync-private).
+/ppt/prompt_1110.md
 !ppt/template/
 ppt/template/*
 !ppt/template/radp-progress-template.pptx

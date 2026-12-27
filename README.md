@@ -1,53 +1,41 @@
-# RADP — Recovery-Aware DP for Distributed LLM Inference
+# RADP / KV-CARE
 
-PETALS 기반 분산 LLM 추론 환경에서 **이기종 엣지 디바이스(Jetson Nano)** 를 활용한 파이프라인 병렬화 구현. 핵심 기여는 **레이어 배치와 장애 복구를 통합한 단일 최적화 문제 (Recovery-Aware DP)**.
+이종 Jetson 엣지 fleet에서 LLM을 파이프라인으로 나눠 추론하고, 추론 도중 장치가 죽어도 KV cache를 복원해 이어 가는 시스템. RADP는 저장소·코드 이름, KV-CARE는 논문에서 쓰는 이름이다.
 
-자세한 연구 동기·알고리즘·실험 계획은 [plan.md](./plan.md) 참조.
+- 문서 안내와 규칙: [AGENTS.md](AGENTS.md)
+- 코드 구조: [ARCHITECTURE.md](ARCHITECTURE.md)
+- 구현·실험 기록: [PHASES.md](PHASES.md)
+- Fleet 배포: [deploy/README.md](deploy/README.md)
 
----
-
-## Quick Start
+## 개발 환경
 
 ```bash
-# 1) 의존성 설치 (개발 + quant 포함은 옵션)
 uv sync --extra dev
+bash scripts/gen_proto.sh                    # gRPC 스텁 생성
+git config core.hooksPath scripts/git-hooks  # 커밋 메시지 검증
 
-# 2) gRPC 스텁 생성
-bash scripts/gen_proto.sh
-
-# 3) 점검
 uv run ruff check radp tests
 uv run mypy radp
-uv run pytest --collect-only
-
-# 4) git 훅 활성화 (Conventional Commits 메시지 검증)
-git config core.hooksPath scripts/git-hooks
+uv run pytest -q                             # 단위 테스트
+uv run pytest -m slow                        # 통합 테스트 (HF 모델 다운로드)
 ```
 
-## CLI
+## 실행
+
+Fleet에서는 Ansible이 설정(`/etc/radp/cluster.yaml`)과 systemd 서비스를 만든다. 설정 형식은 `deploy/roles/radp-coordinator/templates/cluster.yaml.j2`를 본다.
 
 ```bash
-uv run radp-coordinator --config experiments/configs/opt_6_7b_int4.yaml
-uv run radp-worker      --coord <host:port> --device-id jetson-1
-uv run radp-profile     --output profiles/jetson1.json
+uv run radp-coordinator --config <cluster.yaml>
+uv run radp-worker --coord <host:port> --bind <host:port> --device-id <id>
 ```
 
-## 디렉터리 구조
+## 디렉터리
 
 ```
-radp/
-├── common/        # 타입, 프로토콜, 모델 유틸 (공통)
-├── coordinator/   # DP 스케줄러, 복구 테이블, 장애 감지, 게이트웨이
-├── worker/        # 스테이지 추론, 가중치 로더, heartbeat
-├── profiler/      # 레이어/네트워크 프로파일링
-└── cli/           # 엔트리포인트
-experiments/       # 벤치마크 / 시나리오 / 분석 스크립트
-tests/             # pytest 단위 테스트
+radp/          # common · coordinator · worker · profiler · cli
+experiments/   # 측정 드라이버와 분석 (결과는 experiments/results/, git 제외)
+tests/         # pytest
+deploy/        # Ansible playbook
+paper/         # 원고 v4 (Overleaf 연결)
+docs/          # 설계 문서와 모의 심사 기록
 ```
-
-## 구현 단계 (plan.md §4.2)
-
-- **Phase 1**: 오프라인 컴포넌트 (profiler + scheduler + recovery_table)
-- **Phase 2**: 분산 추론 인프라 (protocol + stage_runner + weight_loader + gateway)
-- **Phase 3**: 장애 처리 (heartbeat + failure_detector + 복구 트리거)
-- **Phase 4**: 실험 및 평가

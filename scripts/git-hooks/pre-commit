@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Warn (never block) when a living doc drifts from its source. See AGENTS.md.
+python3 "$(git rev-parse --show-toplevel)/scripts/check_docs.py" >&2 || echo "[pre-commit] fix the docs above (not blocking)" >&2
