@@ -12,7 +12,7 @@ RADP는 저장소·코드의 내부 이름이고, 논문에서 제안 시스템�
 | 어떤 측정값을 쓰나 | `experiments/results/RESULTS_MANIFEST.md` | "사용" 행만 쓴다. "보류"·"폐기"는 원고에 넣지 않는다 |
 | 현재 원고 | `paper_v5/main.tex`과 이것이 input하는 `sections/*.tex` | `paper/`는 v4이고 Overleaf와 연결돼 있다. v5로 교체하기 전에는 고치지 않는다 |
 | 원고 작업 문서 (수치 변경, 수정 대응, 실험 계획) | `STATUS.md`의 "작업 문서" | |
-| 무엇을 언제 했나 | `PHASES.md`의 뒤쪽 섹션 | 각 섹션은 당시 기록이다. 옛 섹션의 "현재"를 지금으로 읽지 말 것 |
+| 무엇을 언제 했나 | `PHASES.md`의 뒤쪽 섹션 | 공개 저장소의 사본은 2026-09까지이고, 이후 기록은 비공개 쪽에서만 이어 쓴다. 각 섹션은 당시 기록이다. 옛 섹션의 "현재"를 지금으로 읽지 말 것 |
 | fleet 설정 (배치, backup, heartbeat) | `deploy/group_vars/all.yml`, 실제 적용값은 ax-1의 `/etc/radp/cluster.yaml` | 비밀값이 있으므로 인용·커밋 금지 |
 | 코드 구조 | `ARCHITECTURE.md` | |
 | 선행연구 | `paper/refs/PAPERS.md` | |

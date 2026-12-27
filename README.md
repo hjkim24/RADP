@@ -4,7 +4,7 @@
 
 - 문서 안내와 규칙: [AGENTS.md](AGENTS.md)
 - 코드 구조: [ARCHITECTURE.md](ARCHITECTURE.md)
-- 구현·실험 기록: [PHASES.md](PHASES.md)
+- 구현·실험 기록 (2026-09까지): [PHASES.md](PHASES.md)
 - Fleet 배포: [deploy/README.md](deploy/README.md)
 
 ## 개발 환경
