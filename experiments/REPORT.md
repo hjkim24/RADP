@@ -1,8 +1,10 @@
 # RADP — 분산 LLM 추론을 위한 Recovery-Aware DP
 
+> **과거 기록 (2026-05 ~ 2026-09).** 12월 TMC 캠페인 결과는 여기에 없다. 이 문서의 8월 7B 수치는 클럭 고정 전, 다른 backup 배치에서 잰 값이라 현재 원고에 쓰지 않는다. 지금 쓰는 숫자는 `experiments/results/RESULTS_MANIFEST.md`를 본다.
+
 **벤치마크 보고서 (라이브 에지 fleet)**
 
-이 보고서는 페이퍼용으로 수집된 모든 라이브 fleet 측정값을 종합한다. 각 실험은 원본 JSON 결과 파일을 출처로 인용한다. 본 문서의 수치는 두 차례의 critical fix — commit `934ea27` (`project_in` 순서), `246a02b` (weight loader prefix mismatch), `382739b` (profiler tokenizer + CUDA timing 버그) — 적용 *이후* 데이터다. 폐기 데이터는 §10 참조.
+이 보고서는 페이퍼용으로 수집된 라이브 fleet 측정값을 종합한다. 각 실험은 원본 JSON 결과 파일을 출처로 인용한다. 본 문서의 유효 수치는 commit `934ea27` (`project_in` 순서), `246a02b` (weight loader prefix mismatch), `382739b` (profiler tokenizer + CUDA timing) 등 계측 수정 이후 데이터다. 폐기 데이터는 §13을 참조하고, 현재 논문 수치는 `B1-7B-CAMPAIGN`과 `paper/sections/evaluation.tex`을 우선한다.
 
 ---
 
@@ -10,15 +12,17 @@
 
 | 클레임 | 근거 | 효과 |
 |---|---|---|
-| Recovery-Aware DP는 처리량 가중 greedy 휴리스틱을 *정상 운영*에서 **이김** (이기종성이 의미 있을 때) | EXP-D2.1, 셀당 n=300 TBT 샘플 | TBT p50 **-6.5%**, 처리량 **+8.3%** |
-| Recovery-Aware DP는 워커 장애에서 **모든 토큰 보존**, R={} baseline은 **70%+ 손실** | EXP-D2.1 + EXP-D3 Phase 3 라이브 fault injection | ours 60/60 ×3 + chain topology 12/12, baseline 17/60 |
-| **RADP-Latency placement가 RADP-Throughput placement를 universally 이김** (28 measurement points 모두에서) | EXP-D3 Phase F + F.2, sync/async × L/T × {3-stage, 4-stage} × C={1,4,8,16} | L > T at **28/28 points** |
-| Async chain forwarding이 pipeline parallelism을 unblock하여 sync chain 대비 **+17-47% throughput** at C=16 | EXP-D3 Phase F.1 (3-stage) + F.2 (4-stage) | chain-length-independent 이득 |
-| Chain topology 위에서도 R (recovery) 가 동등하게 작동 — mirror cache 가 ψ-R orthogonality 보존 | EXP-D3 Phase 2/3 라이브 검증 | 12/12 coherent tokens after mid-chain SIGKILL |
-| 회복 latency는 bounded, 예측 가능, 에지 LLM SLO 안에 들어옴 | EXP-D2.1 + Phase EXP-A2 N=5 | mean 617 ms, p95 670 ms (star topology) |
-| 정상 실행 보호 비용은 bounded이며 double parity가 replication보다 더 비싸지 않음 | B1-RUNTIME-OVERHEAD, 순서 교차 N=3 | off 대비 single −5.11%, double −6.31%, replication −6.30% throughput |
+| KV-CARE의 복구 지연은 prefix length에 대해 평평함 | OPT-6.7B primary/second victim, 각 5-position live sweep | slope **-6.2 / -4.0 ms/position**, Recompute **453.9 / 462.4** |
+| failed-stage input replay는 전체 재계산보다 완만하지만 prefix-dependent | OPT-6.7B Petals-style recovery | **21.4 / 48.1 ms/position** |
+| parity는 replication과 같은 zero-recomputation 영역에서 저장량을 줄임 | 7B measured placement geometry | DejaVu **416**, k=1 **112**, k=2 **224 kB/token** |
+| k=2는 두 non-head stage 동시 실패를 prefix replay 없이 복구 | OPT-6.7B distributed backup mapping, 4 valid positions | **0.53--1.24 s** |
+| placement와 backup assignment의 feasibility가 실제 7B 용량에서 결합됨 | live solve + D2.9 40-cap offline sweep | 1,950 subset 중 496 backup-infeasible; pipeline scope 6.5 GB~actual은 joint-only |
+| single parity의 failure-free 비용은 측정 변동 안에 있음 | OPT-6.7B, interleaved N=3 | throughput **+0.6±10.7%**; double -3.9%, replication -7.6% |
+| Reconfigure는 recovery state 0의 대가로 cold redeployment를 지불 | OPT-6.7B valid n=2 | median **439.4 s** (413.1--465.8) |
 
-**페이퍼 헤드라인 클레임** — *"Recovery-Aware DP는 동일한 R-Ψ joint optimization으로 정상 운영과 장애 회복 둘 다에서 이김. 이 우위는 system architecture variants (star/chain topology, sync/async forwarding, 3-stage/4-stage chains) 와 무관하게 일관 — 결과적으로 4가지 변형 × 4 cells × 3-4 concurrency × 2 chain lengths = 28 measurement points 에서 RADP-Latency가 RADP-Throughput을 strictly dominate"* — 이 7-worker 이기종 에지 클러스터에서 N=3로 backing된 라이브 데이터로 뒷받침된다.
+**현재 페이퍼 헤드라인.** OPT-6.7B를 메인 배포로 사용한다. KV-CARE는 failure position이 깊어져도 prefix를
+재계산하지 않아 복구 latency가 증가하지 않고, DejaVu와 비슷한 recovery level에서 3.71× 적은 state를 보관한다.
+OPT-350M 결과는 cross-tier byte fidelity와 제한된 baseline을 해부하는 small-model microscopy로만 사용한다.
 
 ---
 
@@ -133,7 +137,7 @@ manual-mode cluster.yaml + coord 재시작으로 4 baseline 순차 배포.
 
 ---
 
-## 4. 라이브 측정 — OPT-350M 3-tier (EXP-D2.1, **페이퍼 헤드라인 데이터**)
+## 4. 라이브 측정 — OPT-350M 3-tier (EXP-D2.1, **small-model microscopy / 역사적 성능 실험**)
 
 EXP-D2.1 fix 적용 후. 3 Nano를 `model_torch_device=cpu` per-host inventory override로 CPU 모드 강제하여 인위적 3-tier compute 분할 생성.
 
@@ -145,7 +149,7 @@ EXP-D2.1 fix 적용 후. 3 Nano를 `model_torch_device=cpu` per-host inventory o
 
 가장 느린 device floor = 42 ms × 1 layer = 42 ms.
 
-### 4.1 알고리즘 라이브 비교 (A3b' N=3) — **페이퍼 핵심 그림**
+### 4.1 알고리즘 라이브 비교 (A3b' N=3) — 7B 이전 기준 실험
 
 | 지표 | greedy | **ours** | Δ |
 |---|---|---|---|
@@ -715,6 +719,11 @@ parity/replicate는 죽은 stage를 **다시 forward하지 않으므로**(raw ui
 
 ## B1-RAID6 — double-parity(k=2): O(1) 저장으로 동시 2-실패까지 복구 (실 fleet, 2026-08-03)
 
+> **2026-09-02 정정:** 이 절은 OPT-350M head-heavy placement의 기록이다. 아래 `Σ/max=2.25`와
+> “k≥3은 replication보다 큼”은 그 placement에만 성립한다. 현재 OPT-6.7B placement는 `Σ/max=3.71`이라
+> k=3도 geometry상 replication보다 작지만, k≥3은 구현·평가하지 않았다. 현재 논문과 figure는 따라서
+> k≥3을 “미구현 geometry”로만 표시하며 일반적인 dominated 주장을 하지 않는다.
+
 **무엇.** parity(RAID-5, XOR blob P 1개)를 GF(2⁸) double-parity(RAID-6)로 확장 — 생존 non-head stage들의 KV 컬럼을 P(단순 XOR)와 **Q(gⁱ 가중합, gen=0x02, 다항식 0x11d)** 두 blob에 누적하고, **동시 2-stage 실패**를 P·Q로 2×2 GF 연립을 풀어(Anvin RAID-6) 재계산 0으로 복원. 런타임 토글 `RADP_PARITY_K=1|2` — **k=1은 기존 RAID-5 경로 byte-for-byte**(Q 미할당, 회귀 13/13), k=2에서 단일 실패는 여전히 P만 써서 RAID-5를 **포함**. 워커 무변경(Q는 coord가 기존 push된 컬럼으로 접음). 코드: `radp/coordinator/gf256.py`(2-erasure solver), `parity_cache.py`(Q blob), `gateway.py`(`_recover_parity_double`).
 
 **라이브 5/5 — 2-실패 복원 bit-correct.** 같은 fleet, victim=**on-1[16]·on-6[17-19]**(첫 두 interior non-head, `pick_two_interior_victims`), 동시 dead 마킹 후 GF double-reconstruct: 5개 포지션(P=4,8,16,24,32) 전부 `raid6_branch_ran=True`(코디 로그 `RAID-6 reconstruct: victims=[(16,16),(17,19)] slots=N`) + **`sequence_match=True`**(출력이 무장애 reference와 정확히 일치). 즉 실 하드웨어에서 2-노드 동시장애 KV를 P+Q로 바이트 정확히 복원함이 확인됨.
@@ -733,7 +742,7 @@ parity/replicate는 죽은 stage를 **다시 forward하지 않으므로**(raw ui
 
 †절편 30.3 s는 축퇴 R 인공물(위). RAID-5의 "2-실패 폴백"은 XOR 방정식 1개로 미지수 2개를 못 풀어 발생하는 **수학적 필연**(단일 parity 완결성 게이트)이라 별도 라이브 측정 없이 확정 — replicate/RAID-6만 O(N)/O(1) 저장으로 2-실패를 실제 복구한다.
 
-**일반 Reed-Solomon(k≥3) 확장은 검토 후 미구현 — 이 fleet에선 replicate에 지배당함.** RAID-6는 k=2 Reed-Solomon 소거부호이고, k개 패리티 blob(P,Q,R,…)을 두면 동시 k개까지 복구하도록 일반화된다(Cauchy 생성행렬 + k×k GF 역산; 순진한 Vandermonde는 k≥3에서 일부 소거 패턴에 특이). 하지만 저장 geometry가 확장의 값을 먼저 부정한다: k-parity 저장 = k×max(non-head), replicate = Σ(non-head)이므로 **k-parity가 replicate를 이기려면 `k < Σ(non-head)/max(non-head)`** (balanced 파이프라인이면 = non-head 개수 m). 이 fleet은 Σ/max=**2.25**라 k=1,2만 replicate 미만이고, **k=3부터는 저장이 replicate 초과(1.33×)인데 복구 내성은 3개로 replicate의 "임의 개수"보다 약함 → 완전 열등(dominated).** 즉 일반 RS는 **non-head stage가 많고 균형 잡힌(Σ/max 큰) 큰 파이프라인**에서, f<Σ/max 범위의 중간 다중 내성이 필요할 때만 값을 한다 — 현 5-stage head-heavy fleet의 실질 상한은 RAID-6(k=2). k≥3은 그 레짐이 생기면 착수(future work). GF(2⁸) 필드 산술(`gf256.py`)은 이미 재사용 가능하므로 확장 시 추가되는 건 Cauchy 계수 + 일반 m×m 역산뿐.
+**일반 Reed-Solomon(k≥3) 확장은 검토 후 미구현 — 이 350M placement에서는 replicate에 지배당함.** double parity는 k=2 Reed-Solomon 소거부호이고, k개 패리티 blob(P,Q,R,…)을 두면 동시 k개까지 복구하도록 일반화된다(Cauchy 생성행렬 + k×k GF 역산; 순진한 Vandermonde는 k≥3에서 일부 소거 패턴에 특이). 저장은 k×max(non-head), replication은 Σ(non-head)이므로 k-parity가 replication을 이기려면 `k < Σ(non-head)/max(non-head)`이다. 이 350M placement는 Σ/max=**2.25**라 k=3부터 replication보다 크다. 반면 현재 7B placement는 3.71이므로 이 결론을 일반화할 수 없다; k≥3은 두 배포 모두 미구현·미평가다. GF(2⁸) 필드 산술(`gf256.py`)은 재사용 가능하지만 일반화에는 Cauchy 계수와 일반 m×m 역산이 추가로 필요하다.
 
 **dispatch-precedence 버그(라이브에서 발견·수정, `7522c92`).** 첫 배포 후 스모크가 계속 surgical로 폴백(`raid6_branch=False`, `seq_match=False`, TTR 30 s)했는데, 원인은 first non-head victim(on-1, head 바로 뒤) 크래시가 gRPC trailer 유실 시 `_attribute_chain_failure`에서 **head(ao-2)로 오귀속**되고, `_recover_parity`의 head-check가 RAID-6 double-dispatch보다 **먼저** 실행돼 surgical로 새던 것(opus 리뷰가 "safe but suboptimal"로 예고했던 precedence가 라이브에선 측정 자체를 차단). `self._dead`의 non-head 2개 기준 double-dispatch를 attribution/head-check **앞으로** 이동(head-alive 가드) → 수정 후 5/5 정상. 회귀 테스트 `test_double_dispatch_precedes_head_attribution` 추가.
 
@@ -822,13 +831,63 @@ on-6 893 MB, on-1 1.15 GB, on-2 1.66 GB; AGX 21–23 GB. 워커 RSS 0.3–1.0 GB
 (3) on-3/on-4 제외라 fleet-scope feasibility(D2.9 2행)의 7B판은 offline sweep에 메모리 값만 넣어야 함. (4) 프로파일 258 s는
 cold mmap 지배 — 재부팅 시 placement cache(fingerprint 3787dca35346)로 solve는 건너뛰지만 프로파일은 매번.
 
-**다음.** B1 계열 재측정(latency 5계열 · storage 실측 · protection cost N=3 · double parity)을 7B로; D2.9 offline sweep을 7B snapshot으로.
+**후속 상태.** 아래 `B1-7B-CAMPAIGN`에서 latency 5계열, storage, protection cost, double parity, D2.9를 모두 완료했다.
 출처: coordinator journal 2026-08-30 05:03–05:15 UTC, `/api/cluster`(placement/recovery/phase_ms), gate 스크립트 출력.
 코드: `7c8287c`(bundle bare keys + unit env), `c877781`(rpc timeout), `3905a00`/`b1082ae`(subset skip + test).
 
 ---
 
-## 11. 핵심 발견 정리 (페이퍼)
+## B1-7B-CAMPAIGN — OPT-6.7B 메인 실험 완결 (실 fleet, 2026-08-31~09-02)
+
+**배포와 프로토콜.** OPT-6.7B fp16(32 layers, 12.4 GiB)을 2×AGX Orin 32GB + 4×Orin Nano 8GB의
+6-stage CUDA pipeline에 배치했다. primary victim은 `on-2[7..10]`, 동일 placement의 두 번째 victim은
+`on-5[15..18]`, failure position은 `P={4,8,16,24,32}`, 출력은 36-token greedy reference와 대조했다.
+failure-free median token interval은 454 ms다.
+
+**복구 지연.** primary victim 5/5 sweep의 fit은 Recompute `0.298 s + 453.9 ms·P`, Petals
+`1.012 s + 21.4 ms·P`, KV-CARE k=1 `1.216 s - 6.2 ms·P`다. 두 번째 victim도 각각
+462.4, 48.1, -4.0 ms/position으로 같은 순서를 재현했다. DejaVu는 visibility gate를 통과한 3점에서
+`1.173 s - 15.0 ms·P`; Reconfigure는 유효 2점의 median 439.4 s(range 413.1--465.8)라 slope를 보고하지
+않는다. KV-CARE k=2는 두 stage 동시 실패 4점에서 0.53--1.24 s, `0.584 s + 30.8 ms·P`였다.
+
+**저장량과 정상 실행 비용.** protected KV 합은 425,984 B/token(416 kB), largest column은 114,688
+B/token(112 kB)이다. DejaVu/single/double은 각각 416/112/224 kB/token이다. N=3 interleaved run에서
+protection off는 1.925 tok/s, single parity는 `+0.6±10.7%`(noise), double parity는 `-3.9±3.5%`,
+replication은 `-7.6±2.4%`였다.
+
+**Recovery Feasibility.** 측정 profile을 사용한 40-cap offline sweep에서 pipeline-device backup scope는
+모델이 들어가는 6.5 GB~actual 전 구간이 joint-only였고, 6.0 GB 이하는 model-does-not-fit이었다. whole-fleet
+scope는 4.8 GB 이상에서 cost-first와 joint가 모두 가능했다. 실제 live solve도 1,950개 ordered subset 중
+496개를 backup reservation infeasible로 제거했다.
+
+**정직한 한계.** Reconfigure는 2점, DejaVu는 3/5점, k=2는 4/5점만 유효하다. Reconfigure 보강 중
+fault RPC attribution이 downstream worker를 victim으로 오인하는 경로가 남아 추가 3점을 회수하지 못했다.
+cross-tier byte-fidelity는 CPU stage가 가능한 OPT-350M의 stage 1곳·tier pair 1쌍에서만 측정했다. raw JSON은
+`experiments/results/`가 gitignored라 로컬 source of truth이며, 논문에는 수치와 validity caveat를 함께 옮겼다.
+
+**결과 파일.** `b1_ft_fleet_7b.json`, `b1_ft_fleet_7b_mid.json`, `b1_ft_fleet_7b_part2.json`,
+`b1_ft_fleet_7b_reactive_log_20260901.json`, `b1_steady_7b_n3.json`, `b1_storage_7b.json`,
+`d29_coupling_threshold_20260902.json`.
+
+---
+
+## 11. 핵심 발견 정리
+
+### 11.1 현재 IoT-J 원고 기준 (2026-09-02)
+
+1. **OPT-6.7B가 메인 배포다.** OPT-350M은 cross-tier fidelity, 5-position Reconfigure, 축퇴 backup mapping을 해부하는 small-model microscopy다.
+2. **prefix 재계산이 복구 기울기를 결정한다.** 7B에서 Recompute 453.9 ms/position, Petals 21.4, KV-CARE k=1 -6.2이며, 두 번째 victim에서도 462.4/48.1/-4.0으로 재현됐다.
+3. **KV-CARE와 DejaVu는 모두 zero-recomputation이지만 저장량이 다르다.** 7B에서 DejaVu는 416 kB/token, single parity는 112, double parity는 224 kB/token이다.
+4. **두 동시 실패도 prefix replay 없이 복구된다.** k=2의 4개 유효 지점은 0.53--1.24 s였고, 350M의 30.3 s는 backup 집중에 따른 placement artifact로만 사용한다.
+5. **placement와 recovery assignment의 feasible region이 실제 용량에서 결합된다.** 7B pipeline-device scope에서는 모델이 들어가는 모든 cap에서 joint만 가능했고 cost-first는 실패했다.
+6. **single parity의 정상 실행 비용은 7B 측정 변동 안에 있다.** double parity와 replication은 각각 throughput 3.9%, 7.6% 감소했다.
+7. **KV byte fidelity 주장은 제한적으로 유지한다.** parity/replication의 completed primary branch는 저장된 byte를 설치하지만, cross-tier replay drift 실측은 350M의 한 stage와 CUDA↔CPU 한 쌍에 한정된다.
+8. **현재 증거 경계:** Reconfigure n=2, DejaVu n=3, k=2 n=4이며, non-head fail-stop과 synchronous recovery sweep만 다룬다. network traffic은 evaluation axis에서 제외한다.
+
+### 11.2 역사적 발견 로그 (350M 중심 원고 시기)
+
+아래 항목은 구현·실험 계보 보존용이다. 현재 논문의 headline이나 최신 수치로 재사용하지 말고, 위 §11.1과
+`paper/sections/evaluation.tex`을 우선한다.
 
 1. **DP는 정상 운영에서 이김 — compute 이기종성이 유의미할 때.** OPT-125M 동질 Nano fleet (§3.3)에선 4 placement가 TBT ±3% 안에서 tie. OPT-350M 3-tier fleet (§4)에선 ours가 greedy 대비 **TBT -6.5%**, **처리량 +8.3%**, 조건당 n=300 샘플.
 
@@ -851,7 +910,7 @@ cold mmap 지배 — 재부팅 시 placement cache(fingerprint 3787dca35346)로 
 
 9. **Profiler 가 hidden bug 두 개** (D2.2 §5): tokenizer padding silent no-op + CUDA async timing → AGX vs Nano gap 이 ~0 로 가려졌었음. Commit 382739b 의 fix 가 D2.3+ 의 모든 측정의 전제조건.
 
-16. **RAID-6 double-parity가 O(1) 저장으로 동시 2-실패를 재계산 0으로 복구 — 실 하드웨어에서 bit-correct (§B1-RAID6).** GF(2⁸) P+Q(`RADP_PARITY_K=2` 토글, k=1은 RAID-5 byte-for-byte)로 non-head 2개 동시장애를 2×2 GF 연립으로 복원. 라이브 5/5 `sequence_match=True`, `TTR(P)=30.29 s+2.78 ms·P`로 **slope≈0(zero-recompute, parity 0.87·replicate 2.67과 같은 평탄대)**. 절대 절편 30.3 s는 알고리즘이 아니라 **축퇴 복구테이블 인공물**(자동 R이 non-head 백업을 전부 on-2로 몰아 약한 Nano가 3-stage 호스팅+cold-load; 집중은 상수 offset만 더해 slope는 오염 안 됨) — 깨끗한 절대 TTR은 백업 분산 R 필요(future work). 저장은 이 head-heavy placement에서 raid6/replicate=0.89(얇음; max stage가 합을 지배하는 crossover), balanced-N에선 2/N vs (N-1)/N. 3-way: TTR shape 동일 평탄대, 저장 parity<raid6<replicate, 내성 1<2<임의. RAID-5의 2-실패 폴백은 XOR 미결정계의 수학적 필연. 라이브에서 dispatch-precedence 버그(head-adjacent victim 오귀속) 발견·수정(`7522c92`).
+16. **OPT-350M에서 double parity가 동시 2-실패를 재계산 0으로 복구 — 실 하드웨어에서 bit-correct (§B1-RAID6).** GF(2⁸) P+Q(`RADP_PARITY_K=2` 토글, k=1은 single parity와 byte-for-byte 동일)로 non-head 2개 동시장애를 2×2 GF 연립으로 복원. 라이브 5/5 `sequence_match=True`, `TTR(P)=30.29 s+2.78 ms·P`로 **slope≈0**. 절대 절편 30.3 s는 알고리즘이 아니라 축퇴 복구테이블 인공물이며, 현재 7B 분산-R 측정은 0.53--1.24 s다. 350M 저장은 double/replication=0.89이고 7B에서는 0.54다. k≥3은 구현·평가하지 않았으며 storage dominance는 placement geometry에 따라 달라진다. 라이브에서 dispatch-precedence 버그(head-adjacent victim 오귀속) 발견·수정(`7522c92`).
 
 17. **정상 실행 보호 비용은 순서 교차 N=3에서도 약 5–7%이며 double parity와 replication은 동률 (§B1-RUNTIME-OVERHEAD).** 모드별 30 requests/600 TBT에서 off 대비 single parity는 throughput **−5.11±2.38%**, TBT p50 **+5.79±2.55%**; double parity는 **−6.31±0.26%**, **+7.26±0.52%**; replication은 **−6.30±1.24%**, **+7.17±0.73%**였다. k=2와 replication의 평균 throughput은 4.906238/4.906353 tok/s로 구분되지 않았다.
 
@@ -879,9 +938,11 @@ cold mmap 지배 — 재부팅 시 placement cache(fingerprint 3787dca35346)로 
 
 D2.5 에서 throughput placement (max_stage 균등화) 가 C=4, 8, 16, 32 모두에서 latency placement 와 tie. 원인은 D3 Phase F 에서 밝혀짐 — sync chain forwarding 이 stream 당 모든 stage thread 점유 → pipeline parallelism 차단. Async chain 으로 풀어줬지만 L > T 는 *여전히* (universal dominance 가 throughput-mode 차단 때문이 아니라 R+ψ joint optimization 의 structural property).
 
-### 12.3 메모리 binding regime — 도달 못 함
+### 12.3 메모리 binding regime — 350M에서는 도달 못 함, 7B에서 해소
 
-OPT-350M에서 모든 backup layer 로드 시에도 Nano당 peak 사용량이 1 GB 미만 (8 GB cap 대비). `ours.Ψ == jupiter_dp.Ψ` byte-identical placement가 OPT-125M과 OPT-350M에서 일관 관찰 — backup 메모리 예약이 Ψ를 제약한 적 없음. 메모리 binding regime 도달하려면 작은 RAM Nano + Llama-7B INT4 또는 훨씬 더 깊은 모델 필요. 백로그 항목.
+OPT-350M에서는 모든 backup layer 로드 시에도 Nano당 peak 사용량이 1 GB 미만이라 실제 8 GB cap에서 coupling이 드러나지 않았다.
+이 negative result가 7B 캠페인의 동기였다. OPT-6.7B에서는 live solve가 1,950개 subset 중 496개를 backup infeasible로
+제거했고, offline cap sweep의 pipeline-device scope가 6.5 GB~actual 전 구간에서 joint-only로 나타나므로 이 항목은 해소됐다.
 
 ---
 
@@ -900,6 +961,19 @@ EXP-D2 (D1 fix 이후 첫 측정) 의 일부 placement 도 D2.2 의 profiler fix
 ---
 
 ## 14. 한계 + future work
+
+현재 논문에 적용되는 한계는 다음과 같다. 아래 표의 옛 350M 계획은 구현 계보용으로 남기며 현재 우선순위로 간주하지 않는다.
+
+| 현재 한계 | 논문 영향 | 후속 |
+|---|---|---|
+| Reconfigure 7B가 P=4/8의 2점 | 위치별 slope를 주장할 수 없음 | fault RPC attribution 수정 후 5-position 회수 |
+| DejaVu 7B 3/5, k=2 4/5 | 일부 위치는 visibility/connection gate에서 제외 | 반복 측정으로 confidence interval 확보 |
+| 단일 모델 family와 한 Jetson fleet | 다른 architecture/network로 일반화 제한 | LLaMA/Mistral 및 다른 interconnect 재검증 |
+| fidelity가 350M stage 1곳·CUDA↔CPU 한 쌍 | same-tier/deeper-stage drift 미확인 | tier/stage matrix 확장 |
+| non-head fail-stop만 평가 | head failure, Byzantine/corruption 미지원 | explicit scope 유지; 별도 설계 후 평가 |
+| synchronous recovery sweep | async detection delay 미포함 | recovery work와 detection delay 분리 측정 |
+
+### 역사적 350M 중심 원고의 백로그
 
 | 한계 | 영향 | 대응 |
 |---|---|---|
@@ -929,12 +1003,12 @@ EXP-D2 (D1 fix 이후 첫 측정) 의 일부 placement 도 D2.2 의 profiler fix
 | `a2_kill_ao1_n5.json` | A2 N=5 fault injection |
 | `a3b_opt350m.json` | A3b 4-baseline (파일명 헷갈리는데 실제 OPT-125M) |
 
-### A3 OPT-350M 3-tier (페이퍼 헤드라인, §4)
+### A3 OPT-350M 3-tier (small-model microscopy 및 역사적 성능 실험, §4)
 | 파일 | 범위 |
 |---|---|
 | `opt350m_3tier_baseline.json` | A1' baseline |
 | `a3a_opt350m_3tier_ab4k.json` | A3a 알고리즘 비교 |
-| **`a3b_opt350m_3tier_n3.json`** | **A3b' N=3 페이퍼 헤드라인** |
+| **`a3b_opt350m_3tier_n3.json`** | **A3b' N=3 역사적 성능 기준** |
 
 ### A4 D2.2-2.5 4-CUDA fleet (§5-7)
 | 파일 | 범위 |
@@ -961,7 +1035,18 @@ EXP-D2 (D1 fix 이후 첫 측정) 의 일부 placement 도 D2.2 의 profiler fix
 | `b1_ft_fidelity.json` | cross-tier recomputation KV fidelity |
 | `d29_coupling_threshold_20260830.json` | Recovery Feasibility memory-cap sweep (offline, scope 대칭), §D2.9 |
 
-### A7 Legacy / 폐기
+### A7 OPT-6.7B 메인 캠페인
+| 파일 | 범위 |
+|---|---|
+| `b1_ft_fleet_7b.json` | primary victim Recompute/Petals/KV-CARE k=1, 각 5점 |
+| `b1_ft_fleet_7b_mid.json` | second victim 3-mode, 15/15 valid |
+| `b1_ft_fleet_7b_part2.json` | DejaVu 3점, KV-CARE k=2 4점 |
+| `b1_ft_fleet_7b_reactive_log_20260901.json` | Reconfigure n=2, median/range |
+| `b1_steady_7b_n3.json` | protection off/single/double/replication N=3 |
+| `b1_storage_7b.json` | 416/112/224 kB/token 저장량 |
+| `d29_coupling_threshold_20260902.json` | 7B 40-cap Recovery Feasibility sweep |
+
+### A8 Legacy / 폐기
 | 파일 | 범위 |
 |---|---|
 | `opt350m_baseline_first.json`, `a3a_opt350m.json`, `a3a_opt350m_ab*.json` | EXP-D1 폐기 데이터 (§13) |
