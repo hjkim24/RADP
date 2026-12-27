@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # TMC campaign, run 5: E5 (auto re-profile + fresh solve) and Reconfigure (R).
-# Runs ON ax-1, detached:
-#   cd ~/radp && (setsid nohup bash experiments/campaign_20261205.sh \
-#       > experiments/results/tmc1205/campaign.log 2>&1 < /dev/null &)
-# Rerunning resumes: finished blocks are skipped.
+# Runs ON ax-1, detached; the argument names the results directory:
+#   cd ~/radp && T=tmc1228 && mkdir -p experiments/results/$T && \
+#     (setsid nohup bash experiments/campaign_20261205.sh $T \
+#       > experiments/results/$T/campaign.log 2>&1 < /dev/null &)
+# Rerunning with the same name resumes: finished blocks are skipped and the
+# config saved there is re-installed. A re-measurement needs a NEW name.
 #
 # Same fleet as runs 1-4 (jetson_clocks pinned, Nano desktops off). The
 # placement cache is disabled for the whole run (RADP_PLACEMENT_CACHE=""),
@@ -24,7 +26,8 @@ export ANSIBLE_HOST_KEY_CHECKING=False
 PY=.venv/bin/python
 ANS=".venv/bin/ansible"
 INV=deploy/inventory.ini
-OUT=experiments/results/tmc1205
+TAG=${1:?usage: campaign_20261205.sh <results dir name, e.g. tmc1228>}
+OUT=experiments/results/$TAG
 CFG=/etc/radp/cluster.yaml
 DROPIN=/etc/systemd/system/radp-coordinator.service.d/placement_cache.conf
 mkdir -p "$OUT/resources"
@@ -40,23 +43,34 @@ preflight() {
   fi
   # Clocks are checked on the live sysfs values, not the jetson-clocks unit:
   # the unit stays "active (exited)" after something unpins the clocks, and a
-  # low nvpmodel mode (15W) pins them below the hardware max.
+  # low nvpmodel mode (15W) pins them below the hardware max. The memory clock
+  # (EMC, root-only) is separate: on-2 kept the 15W cap (2133 MHz) after a live
+  # switch to MAXN_SUPER, which slowed its layers 40% through all of tmc1205.
+  # Fan/temperature: ao-1's fan died (rpm 0 at pwm 215+, 75 C idle, 2026-12-27);
+  # healthy boards idle at 45-55 C.
   for h in on-1 on-2 on-5 on-6 ao-1 ao-2; do
     local s
-    s=$($ANS "$h" -i $INV -m shell \
+    s=$($ANS "$h" -i $INV -b -m shell \
           -a 'c=/sys/devices/system/cpu/cpu0/cpufreq; g=$(ls -d /sys/class/devfreq/*gpu* | head -1);
               gtop=$(tr " " "\n" < $g/available_frequencies | sort -n | tail -1);
               p=pinned;
               [ "$(cat $c/scaling_min_freq)" = "$(cat $c/cpuinfo_max_freq)" ] || p="cpu_unpinned($(cat $c/scaling_min_freq)/$(cat $c/cpuinfo_max_freq))";
               [ "$(cat $g/min_freq)" = "$gtop" ] && [ "$(cat $g/max_freq)" = "$gtop" ] || p="$p gpu_unpinned($(cat $g/min_freq)/$(cat $g/max_freq)/$gtop)";
+              e=/sys/kernel/debug/bpmp/debug/clk/emc;
+              [ "$(cat $e/rate)" = "$(cat $e/max_rate)" ] || p="$p emc_below_max($(cat $e/rate)/$(cat $e/max_rate))";
+              rpm=$(cat /sys/class/hwmon/hwmon*/rpm); pwm=$(cat /sys/class/hwmon/hwmon*/pwm1);
+              [ "${rpm:-0}" -gt 0 ] || [ "$pwm" = 0 ] || p="$p fan_stopped(pwm=$pwm)";
+              tj=$(for z in /sys/class/thermal/thermal_zone*; do grep -q "^tj" $z/type && cat $z/temp; done | sort -n | tail -1);
+              [ "${tj:-999999}" -lt 65000 ] || p="$p hot_at_idle(tj=${tj:-unreadable})";
               echo "$(systemctl is-active radp-worker) $p"' \
           2>/dev/null | tail -1)
     if [[ "$s" != "active pinned" ]]; then
-      note "PREFLIGHT FAIL $h: worker/clocks = '$s'"; ok=0
+      note "PREFLIGHT FAIL $h: worker/clocks/fan = '$s'"; ok=0
     fi
   done
   [[ "$(systemctl is-active radp-coordinator)" == "active" ]] || { note "PREFLIGHT FAIL coordinator"; ok=0; }
   grep -q "max_backups_per_host: 1" $CFG || { note "PREFLIGHT FAIL cap"; ok=0; }
+  grep -Eq "heartbeat_timeout_seconds: 5(\.0)?$" $CFG || { note "PREFLIGHT FAIL heartbeat timeout is not 5 s (the paper's value)"; ok=0; }
   grep -q "schedule_mode: manual" $CFG || { note "PREFLIGHT FAIL not the manual spread-R config"; ok=0; }
   $ANS workers -i $INV -m file -a "path=/tmp/radp_fault.json state=absent" >/dev/null 2>&1
   return $(( ok ? 0 : 1 ))
@@ -104,6 +118,26 @@ restart_coord_wait() {  # restart, then wait for the end-of-schedule marker; $1 
   return 1
 }
 
+# Heartbeat timeouts since $1. Nothing here stops a worker's heartbeats except
+# restart_workers, whose timeouts land in the coordinator instance that is
+# replaced right after, so callers pass a time later than that and every hit is
+# a healthy board marked dead (the injected victim keeps heartbeating). The
+# paper's 5 s timeout stands only if the run total is 0.
+FALSE_TIMEOUTS=0
+check_timeouts() {  # since, label
+  local log hits n
+  log=$(journalctl -u radp-coordinator --no-pager --since "$1" 2>/dev/null | grep "radp-coordinator\[")
+  if [[ -z "$log" ]]; then
+    FALSE_TIMEOUTS="unknown"; note "HEARTBEAT $2: no coordinator log lines, not checked"; return
+  fi
+  hits=$(grep "heartbeat timeout" <<<"$log")
+  n=$(grep -c . <<<"$hits")
+  [[ "$FALSE_TIMEOUTS" == "unknown" ]] || FALSE_TIMEOUTS=$(( FALSE_TIMEOUTS + n ))
+  (( n == 0 )) || printf '%s\n' "# $2" "$hits" >> "$OUT/heartbeat_timeouts.log"
+  note "HEARTBEAT $2: $n false timeouts $(grep -o 'heartbeat timeout.*' <<<"$hits" | sort | uniq -c | tr -s ' \n' ' ')"
+}
+coord_start() { systemctl show radp-coordinator -p ActiveEnterTimestamp --value; }
+
 SAVED="$OUT/cluster.yaml.spread_manual"
 make_variants() {
   [[ -f "$SAVED" ]] || cp $CFG "$SAVED"
@@ -142,18 +176,22 @@ restore() {
   else
     note "RESTORE: coordinator not ready after 1800 s, check by hand"
   fi
+  check_timeouts "$(coord_start)" restore
+  note "HEARTBEAT run total: $FALSE_TIMEOUTS false timeouts (must be 0)"
 }
 
 run_r_block() {  # name, then driver args
   local name=$1; shift
   if [[ -f "$OUT/$name.json" ]]; then note "SKIP  $name (already finished)"; return 0; fi
   note "START $name"
+  local since; since=$(date '+%F %T')
   "$PY" -m experiments.b1_ft_fleet --modes reactive_replacement "$@" \
-      --max-tokens 36 --prompt "$PROMPT" --out "tmc1205/$name" --checkpoint "$OUT/$name.jsonl"
+      --max-tokens 36 --prompt "$PROMPT" --out "$TAG/$name" --checkpoint "$OUT/$name.jsonl"
   local rc=$? n_all n_valid
   n_all=$(grep -c . "$OUT/$name.jsonl" 2>/dev/null); n_all=${n_all:-0}
   n_valid=$(grep -c '"valid": true' "$OUT/$name.jsonl" 2>/dev/null); n_valid=${n_valid:-0}
   note "END   $name rc=$rc trials=$n_all valid=$n_valid"
+  check_timeouts "$since" "$name"
 }
 
 # ================================================================== main
@@ -184,6 +222,7 @@ for i in 1 2; do
   else
     note "E5 boot $i: coordinator not ready after 3600 s"
   fi
+  check_timeouts "$(coord_start)" "E5 boot $i"
 done
 
 # ---------------------------------------------------------------- Reconfigure
