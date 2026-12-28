@@ -140,7 +140,7 @@ def deploy(
     model_id: str,
     recovery: RecoveryTable | None = None,
 ) -> None:
-    """Push primaries (and backups, if recovery given) to the workers."""
+    """Push primaries (and backups, if recovery given) and wire the chain."""
     for stage in placement:
         with WorkerClient(addrs[stage.device]) as client:
             client.load_stage(
@@ -165,15 +165,15 @@ def deploy(
                         end_layer=int(js.end_layer),
                         model_id=model_id,
                     )
+    wire_chain(addrs, placement)
 
 
 def wire_chain(addrs: dict[DeviceId, str], placement: Placement) -> None:
     """Chain-wire consecutive stages via SetNextHop so RunStage actually
     forwards past the head worker.
 
-    ``deploy()`` only loads primaries/backups. Without this, every worker's
-    ``_next_hops`` stays empty, ``_get_next_hop`` returns None, and the head
-    worker treats itself as the chain tail -- it runs ONLY its own stage and
+    ``deploy()`` calls this last. Without it, every worker's ``_next_hops``
+    stays empty, ``_get_next_hop`` returns None, and the head worker treats itself as the chain tail -- it runs ONLY its own stage and
     hands the (incomplete) activation straight back to the gateway. Verified
     by instrumenting ``_WorkerServicer.RunStage``: with a 3-stage placement
     and no wiring, only the head stage's RunStage ever fires; with this

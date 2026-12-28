@@ -18,7 +18,6 @@ from experiments._harness import (
     greedy_placement,
     in_process_cluster,
     in_process_cluster_with_mirror,
-    wire_chain,
     write_json,
 )
 from radp.common.types import (
@@ -80,12 +79,8 @@ def generate_reference(*, prompt: str, max_tokens: int) -> tuple[list[int], floa
 
 def generate_wired_reference(*, prompt: str, max_tokens: int) -> list[int]:
     """Healthy-cluster run on the SAME topology the crash-injection lines
-    use (mirror-wired coordinator + ``wire_chain``-ed workers), so the
-    reference is directly comparable token-for-token. ``generate_reference``
-    above uses the plain head-only ``in_process_cluster`` (no
-    ``wire_chain``), which silently runs only the first stage — see
-    ``experiments._harness.wire_chain``'s docstring — so it is not a valid
-    reference for the in-place recovery lines.
+    use (mirror-wired coordinator), so the reference is directly comparable
+    token-for-token.
     """
     toks, _wall = _generate_wired_reference_impl(prompt=prompt, max_tokens=max_tokens)
     return toks
@@ -106,7 +101,6 @@ def _generate_wired_reference_impl(
     device_ids, placement, recovery, _ = chain_config()
     with in_process_cluster_with_mirror(device_ids) as (addrs, servers, attach):
         deploy(addrs, placement, model_id=MODEL_ID, recovery=recovery)
-        wire_chain(addrs, placement)
         gw = RequestGateway(
             placement=placement, recovery=recovery,
             worker_addresses=addrs, model_id=MODEL_ID,
@@ -197,7 +191,6 @@ def _drive_inplace_crash(
     try:
         with in_process_cluster_with_mirror(device_ids) as (addrs, servers, attach):
             deploy(addrs, placement, model_id=MODEL_ID, recovery=recovery)
-            wire_chain(addrs, placement)
             gw = RequestGateway(
                 placement=placement, recovery=recovery,
                 worker_addresses=addrs, model_id=MODEL_ID,
@@ -305,7 +298,6 @@ def run_b0_abort(
     )
     with in_process_cluster_with_mirror(device_ids) as (addrs, servers, attach):
         deploy(addrs, placement, model_id=MODEL_ID, recovery={})
-        wire_chain(addrs, placement)
         gw = RequestGateway(
             placement=placement, recovery={},
             worker_addresses=addrs, model_id=MODEL_ID,
@@ -391,7 +383,6 @@ def run_reactive_replacement(
     )
     with in_process_cluster_with_mirror(device_ids) as (addrs, servers, attach):
         deploy(addrs, placement, model_id=MODEL_ID, recovery={})
-        wire_chain(addrs, placement)
         gw = RequestGateway(
             placement=placement, recovery={},
             worker_addresses=addrs, model_id=MODEL_ID,
@@ -414,7 +405,6 @@ def run_reactive_replacement(
         new_plan = resolve_excluding(victim, survivors)
         surv_addrs = {d: addrs[d] for d in survivors}
         deploy(surv_addrs, new_plan, model_id=MODEL_ID, recovery={})
-        wire_chain(surv_addrs, new_plan)
         gw2 = RequestGateway(
             placement=new_plan, recovery={},
             worker_addresses=surv_addrs, model_id=MODEL_ID,

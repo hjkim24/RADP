@@ -2,18 +2,20 @@
 
 Two measurements:
 
-  A) Mid-decode cache-replay (PRIMARY measurement):
+  A) Mid-decode full replay (PRIMARY measurement):
      Drive prefill + step-by-step decode manually, kill worker-b mid-way,
      observe that the next decode step takes ``recovery_latency_seconds``
-     (which includes synchronous detection + cache replay to backup + retry)
+     (synchronous detection + backup promotion + full-chain replay)
      and the remaining steps continue at steady state. Tokens completed
      should equal max_tokens (no drops).
 
-  B) Wall-clock comparison cache-replay vs re-prefill:
+  B) Wall-clock with and without the failure:
      Run ``gateway.generate(prompt, max_tokens)`` once normally as baseline,
-     once with worker-b stopped BEFORE the call (forces every prefill to
-     re-route via backup), once with the cache forcibly disabled (forces the
-     outer-retry / re-prefill fallback). Compare total wall-clock.
+     once with worker-b stopped BEFORE the call (its prefill recovers onto
+     the backup). Compare total wall-clock.
+
+The gateway runs its default recovery mode, full_replay (Recompute). For the
+other modes use experiments/b1_ft_baselines.py.
 """
 
 from __future__ import annotations
@@ -123,25 +125,9 @@ def measure_e2e_wall_clock(*, prompt: str, max_tokens: int) -> dict[str, object]
         replay_tokens = gw.generate(prompt, max_tokens=max_tokens)
         results["cache_replay_seconds"] = time.perf_counter() - t0
 
-    # re_prefill: same as above but with cache history disabled, forcing
-    # the outer-retry/re-prefill fallback inside `generate`.
-    with in_process_cluster(["worker-a", "worker-b", "worker-c"]) as (addrs, servers):
-        deploy(addrs, placement, model_id=MODEL_ID, recovery=recovery)
-        gw = RequestGateway(placement=placement, recovery=recovery,
-                            worker_addresses=addrs, model_id=MODEL_ID)
-        gw.cache.get_history = lambda *a, **kw: []  # type: ignore[method-assign]
-        gw.generate(prompt, max_tokens=2)
-        servers[DeviceId("worker-b")].stop()
-        t0 = time.perf_counter()
-        reprefill_tokens = gw.generate(prompt, max_tokens=max_tokens)
-        results["re_prefill_seconds"] = time.perf_counter() - t0
-
     results["baseline_tokens"] = baseline_tokens
     results["cache_replay_tokens"] = replay_tokens
-    results["re_prefill_tokens"] = reprefill_tokens
-    results["sequences_all_match"] = (
-        baseline_tokens == replay_tokens == reprefill_tokens
-    )
+    results["sequences_all_match"] = baseline_tokens == replay_tokens
     return results
 
 
@@ -168,9 +154,8 @@ def main() -> None:
     log.info("B) end-to-end wall-clock comparison")
     b = measure_e2e_wall_clock(prompt=args.prompt, max_tokens=args.max_tokens)
     log.info(
-        "  baseline=%.3fs cache_replay=%.3fs re_prefill=%.3fs match=%s",
-        b["baseline_seconds"], b["cache_replay_seconds"],
-        b["re_prefill_seconds"], b["sequences_all_match"],
+        "  baseline=%.3fs cache_replay=%.3fs match=%s",
+        b["baseline_seconds"], b["cache_replay_seconds"], b["sequences_all_match"],
     )
 
     out = {

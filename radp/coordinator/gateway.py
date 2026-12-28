@@ -246,6 +246,9 @@ class RequestGateway:
         self._mirror_count = 0
         self._mirror_bytes = 0
         self._mirror_lock = threading.Lock()
+        # Stage ranges that have ever shipped a KV column (see
+        # _warn_if_kv_not_shipped).
+        self._kv_shipped: set[tuple[int, int]] = set()
 
         # EXP-D3 Phase F async chain.
         # `chain_mode == "async"` flips RunStage calls to fire-and-forget;
@@ -371,6 +374,7 @@ class RequestGateway:
         (MirrorKV), dispatching on ``recovery_mode`` — replicate keeps every
         stage's column verbatim; every other mode XORs it into parity."""
         key = (int(start_layer), int(end_layer))
+        self._kv_shipped.add(key)
         if self.recovery_mode == "replicate":
             self.replica_cache.store(
                 RequestId(request_id), key, int(position), kv_bytes
@@ -379,6 +383,29 @@ class RequestGateway:
             self.parity_cache.xor_in(
                 RequestId(request_id), key, int(position), kv_bytes,
                 coeff_index=self._parity_coeff.get(key, 0),
+            )
+
+    def _warn_if_kv_not_shipped(self, request_id: RequestId) -> None:
+        """Name the non-head workers that never shipped KV although the mode
+        needs it. Without RADP_PARITY=1 on a worker, parity/replicate recovery
+        falls back to surgical replay and still returns correct tokens, so
+        nothing else reveals that the wrong method ran."""
+        if self.recovery_mode not in {"parity", "replicate"}:
+            return
+        state = self._requests.get(request_id)
+        # Pushes are asynchronous: only judge once decoding got under way.
+        if state is None or len(state.generated_token_ids) < 2:
+            return
+        silent = [
+            str(s.device) for s in self.placement
+            if int(s.start_layer) > 1
+            and (int(s.start_layer), int(s.end_layer)) not in self._kv_shipped
+        ]
+        if silent:
+            log.warning(
+                "recovery_mode=%s but no KV ever arrived from %s; recovery will "
+                "fall back to surgical replay. Is RADP_PARITY=1 set on these "
+                "workers?", self.recovery_mode, silent,
             )
 
     def mirror_stats(self) -> dict[str, int]:
@@ -1939,6 +1966,7 @@ class RequestGateway:
 
     def _evict_everywhere(self, request_id: RequestId) -> None:
         """Best-effort: ask every (currently-alive) worker to drop this request's cache."""
+        self._warn_if_kv_not_shipped(request_id)
         self.cache.evict_request(request_id)
         self.parity_cache.evict_request(request_id)
         self.replica_cache.evict_request(request_id)

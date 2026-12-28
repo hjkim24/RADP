@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from experiments._harness import deploy, in_process_cluster_with_mirror, wire_chain
+from experiments._harness import deploy, in_process_cluster_with_mirror
 from radp.common.types import DeviceId, LayerIdx, Stage
 from radp.coordinator.gateway import RequestGateway
 
@@ -39,7 +39,6 @@ def test_interior_stage_mirror_populated() -> None:
     }
     with in_process_cluster_with_mirror(ids) as (addrs, servers, attach):
         deploy(addrs, placement, model_id=MODEL_ID, recovery=recovery)
-        wire_chain(addrs, placement)  # chain-forward past the head stage
         gw = RequestGateway(
             placement=placement, recovery=recovery,
             worker_addresses=addrs, model_id=MODEL_ID,

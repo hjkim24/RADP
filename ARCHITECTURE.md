@@ -5,7 +5,7 @@
 - **스케줄러**: 레이어 배치(Ψ)와 backup 지정(R)을 함께 푼다.
 - **KV-CARE**: 여러 stage의 KV를 묶은 패리티로, 죽은 stage의 KV를 재계산 없이 복원한다.
 
-이 문서는 **코드 구조와 데이터 흐름**만 다룬다. 2026-12-27에 `radp/` 코드를 읽고 새로 썼다. 코드와 다르면 코드가 맞다. 구현 기록은 [PHASES.md](PHASES.md), 측정값의 위치와 논문 용어는 [AGENTS.md](AGENTS.md)를 본다. 9월 16일 기준 그림은 `docs/architecture/radp-runtime.html`에 있다.
+이 문서는 **코드 구조와 데이터 흐름**만 다룬다. 2026-12-28에 `radp/` 코드와 대조했다. 코드와 다르면 코드가 맞다. 구현 기록은 [PHASES.md](PHASES.md), 측정값의 위치와 논문 용어는 [AGENTS.md](AGENTS.md)를 본다. 9월 16일 기준 그림은 `docs/architecture/radp-runtime.html`에 있다.
 
 ---
 
@@ -163,7 +163,7 @@ auto 모드의 프로파일부터는 별도 스레드에서 돈다. gateway가 �
 
 **gateway 생성.** coordinator는 임베딩, 최종 norm, lm_head만 올린다. transformer block은 올리지 않는다. 디스크가 작으면 `RADP_HEAD_BUNDLE`로 `extract_head_bundle.py`가 만든 작은 파일을 읽는다.
 
-**in-process 실행 주의.** `experiments/_harness.py`의 `deploy()`는 체인을 연결하지 않는다. 여러 stage를 쓰려면 `wire_chain()`도 불러야 하며, 빠뜨리면 첫 stage만 실행된다. 체인 구조 이전에 만든 `run_normal.py`, `run_failure.py`, `run_concurrent.py`는 이를 부르지 않으므로 **지금 돌린 결과를 쓰면 안 된다.**
+**in-process 실행.** 한 컴퓨터 안에서 돌릴 때는 `experiments/_harness.py`의 `deploy()`가 stage 배포와 체인 연결을 함께 한다. tail에 head는 올리지 않아 coordinator가 직접 토큰을 뽑는다. `WorkerClient.load_stage`를 직접 부르는 코드는 `wire_chain()`도 불러야 하며, 빠뜨리면 첫 stage만 실행된다.
 
 ---
 
@@ -329,7 +329,7 @@ fleet의 설정 파일은 [deploy/](deploy/README.md)의 Ansible 템플릿이 �
 | `RADP_DEVICE_ID`, `RADP_BIND`, `RADP_COORD`, `RADP_HEARTBEAT_INTERVAL_S`, `RADP_TORCH_DEVICE`, `RADP_DTYPE`, `RADP_DEVICE_CLASS` | 워커 | 명령행 인자의 기본값 |
 | `RADP_FAULT_INJECTION`, `RADP_FAULT_SPEC` | 워커 | 시험용 장애 주입. 평소에는 꺼 둠 |
 
-`RADP_PARITY` 없이 `parity`나 `replicate`를 쓰면 오류 없이 Petals 방식으로 물러난다. 측정할 때는 로그에서 실제로 어떤 방식이 실행됐는지 확인해야 한다.
+`RADP_PARITY` 없이 `parity`나 `replicate`를 쓰면 복구가 Petals 방식으로 물러난다. 토큰은 맞게 나오므로 출력만으로는 알 수 없다. coordinator는 decode까지 간 요청이 끝날 때 KV를 한 번도 보내지 않은 워커를 `no KV ever arrived from [...]` 경고로 알린다. 측정할 때는 `PARITY reconstruct:` 같은 복원 로그도 확인한다(`b1_ft_fleet.py`는 자동으로 확인).
 
 ---
 
@@ -375,6 +375,7 @@ uv run mypy radp
 | 무인 측정 | `experiments/campaign_20261205.sh` |
 | 배치 가능성·최적성 분석 (보드 불필요) | `experiments/d29_*.py`, `experiments/placement_*.py` |
 | 한 컴퓨터 안에서 복구 방식 비교 | `experiments/b1_ft_baselines.py` |
+| 한 컴퓨터 안에서 기본 동작 확인 | `experiments/run_normal.py`, `experiments/run_failure.py`, `experiments/run_concurrent.py` |
 | 배치 알고리즘만 비교 (서버 없음) | `experiments/run_algorithm.py` |
 
 ---
