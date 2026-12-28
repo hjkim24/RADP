@@ -26,6 +26,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "grpcio-tools",
+  "httpx",  # starlette.testclient
   "pytest",
   "pytest-asyncio",
   "ruff",

@@ -349,7 +349,7 @@ fleet의 설정 파일은 [deploy/](deploy/README.md)의 Ansible 템플릿이 �
 | 샘플링 방식 추가 | [sampling.py](radp/coordinator/sampling.py). 실제 배포에 적용하려면 tail의 argmax(`run_tail_and_sample`)도 고쳐야 함 |
 | 복구 방식 추가 | gateway에 `_recover_*`를 만들고 `recovery_mode` 검사와 `_recover_from_chain_failure`의 분기에 추가. KV를 새로 저장하면 `record_kv`도 수정 |
 | 비교용 배치 추가 | `experiments/_harness.py`의 `greedy_placement` 옆 |
-| RPC 변경 | `radp.proto`를 고치고 `scripts/gen_proto.sh` 실행 |
+| RPC 변경 | `radp.proto`를 고치고 `uv run bash scripts/gen_proto.sh` 실행 |
 
 non-head stage의 KV를 읽을 때는 `cache.get_seq_length(layer_idx=start-1)`처럼 자기 첫 레이어를 지정해야 한다. 기본값인 레이어 0은 비어 있어 위치가 조용히 틀어진다.
 
@@ -359,7 +359,7 @@ non-head stage의 KV를 읽을 때는 `cache.get_seq_length(layer_idx=start-1)`�
 
 ```bash
 uv sync --extra dev
-bash scripts/gen_proto.sh
+uv run bash scripts/gen_proto.sh
 git config core.hooksPath scripts/git-hooks
 
 uv run pytest -q            # 기본: slow 제외

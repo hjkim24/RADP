@@ -11,7 +11,7 @@
 
 ```bash
 uv sync --extra dev
-bash scripts/gen_proto.sh                    # gRPC 스텁 생성
+uv run bash scripts/gen_proto.sh             # gRPC 스텁 생성
 git config core.hooksPath scripts/git-hooks  # 커밋 메시지 검증
 
 uv run ruff check radp tests
