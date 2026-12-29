@@ -6,11 +6,12 @@ Only rows that RESULTS_MANIFEST.md marks "사용" (use) go in:
       KV-CARE k=1                       <- tmc1203/A_k1.jsonl          (streaming, 49b983c)
       KV-CARE k=2 (real double failure) <- tmc1203/C_k2_on2_ao2.jsonl  (streaming, 49b983c)
   - protection cost, 18 complete rounds <- tmc1204/steady_summary.json (da8d601)
-Reconfigure is NOT in these files (the figure scripts still read the August
-log; re-measurement pending). Long-context rows (P >= 128) are excluded on
+  - Reconfigure, victim on-5, P in {4..32}, 2 repeats <- tmc1228/R_main.jsonl
+    (the pilot trial is left out so every position has two)
+Long-context rows (P >= 128) are excluded on
 purpose: their use is undecided.
 
-Writes experiments/results/tmc_v5/{recovery_single_on2,protection_cost}.json.
+Writes experiments/results/tmc_v5/{recovery_single_on2,reconfigure,protection_cost}.json.
 Every trial keeps a "source" field naming its file.
 """
 
@@ -49,6 +50,14 @@ def main() -> None:
         fits[mode] = {**f, "n_points": len(pts)}
     (OUT / "recovery_single_on2.json").write_text(json.dumps(
         {"sources": [s for s, _ in SINGLE], "trials": trials, "fits": fits}, indent=1))
+
+    rel = "tmc1228/R_main.jsonl"
+    rows = [{**json.loads(line), "source": rel} for line in open(RESULTS / rel) if line.strip()]
+    rows = [t for t in rows if t["valid"]]
+    f = _linfit([t["position"] for t in rows], [t["ttr_seconds"] for t in rows])
+    fits["reactive_replacement"] = {**f, "n_points": len(rows)}
+    (OUT / "reconfigure.json").write_text(json.dumps(
+        {"source": rel, "trials": rows, "fit": fits["reactive_replacement"]}, indent=1))
 
     agg = json.load(open(RESULTS / "tmc1204/steady_summary.json"))["aggregate"]
     out = {}
